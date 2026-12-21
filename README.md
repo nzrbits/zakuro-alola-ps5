@@ -8,6 +8,14 @@
   <a href="README.de.md">Deutsch</a> · <a href="#quick-start">Quick start</a> · <a href="#dualsense">DualSense</a> · <a href="docs/BUILD.md">Build details</a> · <a href="NOTICE.md">Credits</a>
 </p>
 
+## Why I built Zakuro Alola
+
+I wanted to play **Pokémon Ultra Sun** on my TV, use the DualSense touchpad for the lower screen and hold R1 to speed through familiar stretches of the game. With my previous setup, the audio would stutter when I sped things up.
+
+Version 0.4 already feels much smoother on my **standard PS5**, even when I’m running through big cities. I can hold R1 without hearing the audio glitches I used to get. That’s what made me want to share this project.
+
+*This is my experience with my own 0.4 build. The public build’s built-in fast-forward fades the audio out while you hold R1 and brings it back when you let go.*
+
 <p align="center">
   <img src="assets/start.png" width="60%" alt="German first-start prompt with the island illustration">
   <img src="docs/pause.png" width="35%" alt="German pause menu with layout, performance and graphics settings">
@@ -69,7 +77,7 @@ The launcher prints a new private folder under `~/Zakuro-Alola-builds/`. Use `py
 
 Use the D-pad and Cross in the pause menu. Circle resumes. Confirm **Zur PS5 zurück** twice to exit. Layout and vertex preferences are saved. Vertex changes apply at next launch. Interpolation and counters can be tried during a session.
 
-Fast-forward fades game audio out and restores it on release. Actual speed depends on the scene. When a user cheat is enabled, the extra speed multiplier is disabled to avoid stacking speed changes. R1 and L1 still reach the game and your own codes. No encounter modifier is bundled.
+Actual fast-forward speed depends on the scene. When a user cheat is enabled, the extra speed multiplier is disabled to avoid stacking speed changes. R1 and L1 still reach the game and your own codes. No encounter modifier is bundled.
 
 ## Bring a save
 

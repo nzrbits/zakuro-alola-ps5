@@ -8,6 +8,14 @@
   <a href="README.md">English</a> · <a href="#schnellstart">Schnellstart</a> · <a href="#dualsense">DualSense</a> · <a href="#spielstand-mitnehmen">Spielstand</a> · <a href="NOTICE.md">Mitwirkende</a>
 </p>
 
+## Warum ich Zakuro Alola gebaut habe
+
+Ich wollte **Pokémon Ultrasonne** auf dem Fernseher spielen, den unteren Bildschirm mit dem DualSense-Touchpad bedienen und bekannte Strecken mit R1 vorspulen. Bei meinem bisherigen Setup hat der Ton beim Vorspulen immer wieder gestottert.
+
+Schon mit Version 0.4 spielt sich Ultrasonne auf meiner **ganz normalen PS5** deutlich flüssiger. Selbst in großen Städten läuft das Spiel rund. Beim Vorspulen mit R1 höre ich keine Tonaussetzer mehr. Das Spielgefühl ist inzwischen so gut, dass ich das Projekt teilen wollte.
+
+*Diese Erfahrung bezieht sich auf meine private 0.4-Fassung. Die eingebaute Vorspulfunktion der öffentlichen Version blendet den Ton beim Halten von R1 aus und beim Loslassen wieder ein.*
+
 <p align="center">
   <img src="assets/start.png" width="60%" alt="Startbildschirm mit Inselmotiv und Bestätigungstasten">
   <img src="docs/pause.png" width="35%" alt="Pausenmenü mit Bildschirmaufteilung und Grafikoptionen">
@@ -69,7 +77,7 @@ Der Befehl zeigt einen neuen privaten Ordner unter `~/Zakuro-Alola-builds/` an. 
 
 Im Pausenmenü steuerst du mit dem Steuerkreuz und bestätigst mit Kreuz. Kreis setzt das Spiel fort. **Zur PS5 zurück** musst du zweimal bestätigen. Bildschirmaufteilung und Vertex-Einstellung werden gespeichert. Die Vertex-Änderung greift beim nächsten Start. Zwischenbilder und Leistungsanzeige kannst du für die laufende Sitzung ausprobieren.
 
-Beim eingebauten Vorspulen blendet die App den Ton aus und beim Loslassen wieder ein. Das erreichbare Tempo hängt von der Szene ab. Sobald ein eigener Cheat aktiviert ist, deaktiviert die App den zusätzlichen Geschwindigkeitsfaktor. So verdoppelt sie das Tempo eines eigenen Codes nicht noch einmal. R1 und L1 erreichen weiterhin das Spiel und eigene Codes. Ein Cheat gegen wilde Begegnungen ist nicht enthalten.
+Das erreichbare Tempo beim Vorspulen hängt von der Szene ab. Sobald ein eigener Cheat aktiviert ist, deaktiviert die App den zusätzlichen Geschwindigkeitsfaktor. So verdoppelt sie das Tempo eines eigenen Codes nicht noch einmal. R1 und L1 erreichen weiterhin das Spiel und eigene Codes. Ein Cheat gegen wilde Begegnungen ist nicht enthalten.
 
 ## Spielstand mitnehmen
 
