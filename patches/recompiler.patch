@@ -1,0 +1,23 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -21,7 +21,7 @@
+ 
+ [dependencies]
+ recomp-abi = { path = "abi", default-features = false }
+-zakuro-cpu = { git = "https://github.com/fearkov/zakuro", optional = true }
++zakuro-cpu = { path = "../zakuro/crates/zakuro-cpu", optional = true }
+ 
+ [target.'cfg(unix)'.dependencies]
+ libc = "0.2"
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -198,6 +198,9 @@
+     let gcc = compiler.is_gcc();
+     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+     let jobs = if background { cores.saturating_sub(1).max(1) } else { cores };
++    // Bound the memory used by a batch on smaller Apple Silicon machines.
++    let jobs = std::env::var("ALOLA_JOBS").ok().and_then(|v| v.parse::<usize>().ok())
++        .filter(|&n| n>0).map(|bound| jobs.min(bound)).unwrap_or(jobs);
+     let budget = spare_memory().map(|spare| spare.saturating_sub(RESERVE));
+     let needs: Vec<u64> =
+         sources.iter().map(|source| std::fs::metadata(dir.join(source)).map_or(0, |m| m.len()) * MEMORY_PER_BYTE).collect();

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+<defs>
+ <radialGradient id="night" cx="82%" cy="28%" r="94%"><stop stop-color="#12495D"/><stop offset="0.62" stop-color="#0B2439"/><stop offset="1" stop-color="#08192D"/></radialGradient>
+ <clipPath id="frame"><circle cx="966" cy="252" r="189"/></clipPath>
+</defs>
+<path fill="url(#night)" d="M0 0H1280V720H0Z"/>
+<g fill="none" stroke="#81DACE" stroke-width="1" opacity=".14">
+ <circle cx="966" cy="252" r="203"/><circle cx="966" cy="252" r="226"/>
+ <path d="M0 435 Q179 376 389 428T770 413T1280 367 M0 460Q165 405 384 446T792 426T1280 392"/>
+</g>
+<g clip-path="url(#frame)"><g transform="translate(729.5 15.5) scale(.924)"><!-- ART --></g></g>
+<g font-family="Lato" fill="#F4F7F9">
+ <text x="88" y="106" font-size="24" font-weight="700" fill="#72E4D4" letter-spacing="5">ZAKURO</text>
+ <text x="255" y="106" font-size="22" font-weight="500" fill="#B1C9D7" letter-spacing="1.5">PS5  /  FUNKTIONSTEST</text>
+ <text x="82" y="245" font-size="126" font-weight="700" letter-spacing="-5">Alola</text>
+ <text x="90" y="316" font-size="32" font-weight="600">Keine Spielkopie geladen.</text>
+ <text x="90" y="364" font-size="26" font-weight="500" fill="#C5D8E4">Drücke die Tasten für den Bild- und Tontest.</text>
+ <!-- BUTTONS -->
+ <path d="M90 607H1190" stroke="#315164" stroke-width="2"/>
+ <text x="90" y="657" font-size="23" font-weight="600" fill="#C6DBE6">Zum Beenden Touchpad und Options gleichzeitig drücken.</text>
+ <text x="1190" y="657" text-anchor="end" font-size="21" font-weight="700" fill="#78D7CE" letter-spacing="2">TEST  0.4</text>
+</g>
+</svg>

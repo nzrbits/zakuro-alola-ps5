@@ -1,0 +1,2410 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -6,7 +6,6 @@
+     "crates/zakuro-cpu",
+     "crates/zakuro-gpu",
+     "crates/zakuro-core",
+-    "crates/zakuro",
+ ]
+ 
+ [workspace.package]
+@@ -27,7 +26,7 @@
+ thiserror = "2"
+ bitflags = { version = "2", features = ["serde"] }
+ serde = { version = "1", features = ["derive"] }
+-recomp-abi = { git = "https://github.com/fearkov/3dsrecomp" }
++recomp-abi = { path = "../recompiler/abi" }
+ rayon = "1"
+ memmap2 = "0.9"
+ bytemuck = { version = "1", features = ["derive"] }
+--- a/crates/zakuro-core/Cargo.toml
++++ b/crates/zakuro-core/Cargo.toml
+@@ -3,6 +3,12 @@
+ version.workspace = true
+ edition.workspace = true
+ license.workspace = true
++
++[features]
++# the PS5 runner (src/ps5.rs), linked with ps5/src/entry.c
++ps5 = []
++# zakuro_ps5_main comes from the program linking the core in (zakuro-ps5, w/ the remaster), not from here
++ps5-extras = ["ps5"]
+ 
+ [dependencies]
+ symphonia-codec-aac = "0.6"
+--- a/crates/zakuro-core/src/cheats.rs
++++ b/crates/zakuro-core/src/cheats.rs
+@@ -23,6 +23,8 @@
+     code: Vec<Option<Line>>,
+     /// one of zakuro's enhancements, not the player's, stays out of the cheat file
+     pub builtin: bool,
++    /// on but held back for now, like a battle cheat out of battle
++    pub paused: bool,
+     /// what an enhancement's code overwrote by addr, put back when it's turned off
+     /// a player's cheat keeps what it wrote like in Citra, free money stays free money
+     pub(crate) overwrote: BTreeMap<u32, Overwrote>,
+@@ -73,7 +75,7 @@
+ impl Cheat {
+     pub fn new(name: &str, lines: Vec<String>, notes: Vec<String>) -> Cheat {
+         let code = lines.iter().map(|line| Line::parse(line)).collect();
+-        Cheat { name: name.to_owned(), enabled: false, notes, lines, code, builtin: false, overwrote: BTreeMap::new() }
++        Cheat { name: name.to_owned(), enabled: false, notes, lines, code, builtin: false, paused: false, overwrote: BTreeMap::new() }
+     }
+ 
+     pub fn lines(&self) -> &[String] {
+@@ -215,7 +217,7 @@
+             restore(system, &mut ranges, overwrote);
+         }
+         let cheat = &mut system.cheats[index];
+-        if cheat.enabled {
++        if cheat.enabled && !cheat.paused {
+             let code = std::mem::take(&mut cheat.code);
+             ranges.overwrote = cheat.builtin.then(|| std::mem::take(&mut cheat.overwrote));
+             execute(system, &code, pad, &mut ranges);
+--- a/crates/zakuro-core/src/lib.rs
++++ b/crates/zakuro-core/src/lib.rs
+@@ -17,6 +17,8 @@
+ pub mod room;
+ pub mod recompiled;
+ pub mod services;
++#[cfg(feature = "ps5")]
++pub mod ps5;
+ pub mod state;
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+@@ -54,6 +56,8 @@
+     pub hardware_renderer: bool,
+     /// swap the title's textures for the texture pack in its mods folder, needs the host GPU
+     pub texture_packs: bool,
++    /// lay the files in the title's mods folder (romfs, code) over the game's, off plays the game as it shipped
++    pub romfs_mods: bool,
+     /// the title's update CIA, whose code and data it runs
+     pub update: Option<std::path::PathBuf>,
+     /// the title's DLC CIAs
+@@ -95,6 +99,7 @@
+             data_dir: None,
+             hardware_renderer: false,
+             texture_packs: true,
++            romfs_mods: true,
+             update: None,
+             dlc: Vec::new(),
+             enhancements: std::collections::BTreeMap::new(),
+@@ -342,6 +347,51 @@
+         self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+         self.end_frame();
+         FrameOutcome::Completed
++    }
++
++    /// runs a function of the game's to its return in the interpreter, between frames, like an interrupt would:
++    /// the registers are put back after, the stack it uses is below the running thread's, an svc stops it
++    /// (a function that'd wait or call the kernel isn't one to call this way), returns its r0
++    pub fn call_guest(&mut self, function: u32, args: &[u32], most: usize) -> Result<u32, String> {
++        const RETURN: u32 = 0xFFFF_FFF0;
++        let saved = self.cpu.clone();
++        let sp = (saved.regs[13].wrapping_sub(0x1000)) & !7;
++        for (index, &arg) in args.iter().take(4).enumerate() {
++            self.cpu.regs[index] = arg;
++        }
++        self.cpu.regs[13] = sp;
++        self.cpu.regs[14] = RETURN;
++        self.cpu.regs[15] = function & !1;
++        self.cpu.cpsr.thumb = function & 1 != 0;
++        let mut outcome = Err(format!("0x{function:08X} didn't return in {most} instructions"));
++        self.sync_gpu_for_cpu();
++        for _ in 0..most {
++            if self.cpu.regs[15] & !1 == RETURN {
++                outcome = Ok(self.cpu.regs[0]);
++                break;
++            }
++            if !self.memory.is_executable(self.cpu.regs[15]) {
++                outcome = Err(format!("0x{function:08X} branched to 0x{:08X}", self.cpu.regs[15]));
++                break;
++            }
++            match self.cpu.step(&mut self.memory) {
++                None => {}
++                Some(Exit::Supervisor(number)) => {
++                    outcome = Err(format!("0x{function:08X} called svc 0x{number:02X} at 0x{:08X}", self.cpu.regs[15]));
++                    break;
++                }
++                Some(other) => {
++                    outcome = Err(format!("0x{function:08X} stopped, {other:?}"));
++                    break;
++                }
++            }
++        }
++        self.memory.clear_gpu_sync();
++        let cycles = self.cpu.cycles;
++        self.cpu = saved;
++        // the time it took is the game's
++        self.cpu.cycles = cycles;
++        outcome
+     }
+ 
+     /// moves the machine one instr forward, doing any due scheduling first
+--- a/crates/zakuro-core/src/loader.rs
++++ b/crates/zakuro-core/src/loader.rs
+@@ -59,11 +59,18 @@
+ /// the main thread's stack ends where the shared memory region starts, like the retail kernel does
+ const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
+ 
+-pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
+-    let mut title = Title::load(path)?;
++pub fn load(path: impl AsRef<std::path::Path>, config: Config) -> Result<System, LoadError> {
++    load_title(Title::load(path)?, config)
++}
++
++pub(crate) fn load_title(mut title: Title, mut config: Config) -> Result<System, LoadError> {
+     log::info!("loaded {}", title.describe());
+     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
+-    crate::mods::lay(&mut title, config.data_dir.as_deref());
++    if config.romfs_mods {
++        crate::mods::lay(&mut title, config.data_dir.as_deref());
++    } else {
++        log::info!("mods: off for this game, it plays as it shipped");
++    }
+     let dlc = load_dlc(&title, &config.dlc);
+ 
+     let exheader = &title.exheader;
+--- a/crates/zakuro-core/src/mods.rs
++++ b/crates/zakuro-core/src/mods.rs
+@@ -19,6 +19,92 @@
+     dir(data_dir, program_id).join("textures")
+ }
+ 
++/// mods kept apart, each its own folder (w/ a romfs folder) in here, the ones the packs list names laid over the game
++/// together, later ones winning
++pub const PACKS: &str = "packs";
++/// the packs to use, a name a line, in order; w/o it every pack is used
++pub const PACKS_ON: &str = "packs-on.txt";
++/// where the packs in use are put together, beside them
++const MERGED: &str = ".merged";
++
++/// the packs a title's mods folder has, by name
++pub fn packs(data_dir: &Path, program_id: u64) -> Vec<String> {
++    let mut names: Vec<String> = std::fs::read_dir(dir(data_dir, program_id).join(PACKS))
++        .map(|entries| entries.flatten().filter(|entry| entry.path().is_dir()).filter_map(|entry| entry.file_name().into_string().ok()).collect())
++        .unwrap_or_default();
++    names.sort();
++    names
++}
++
++/// the folder w/ the loose romfs and the packs in use put together in it, by hard links (copies where they can't
++/// be), or none when there are no packs
++fn merged(dir: &Path) -> Option<PathBuf> {
++    let packs = dir.join(PACKS);
++    if !packs.is_dir() {
++        return None;
++    }
++    let names: Vec<String> = match std::fs::read_to_string(dir.join(PACKS_ON)) {
++        Ok(list) => list.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect(),
++        Err(_) => {
++            let mut all: Vec<String> = std::fs::read_dir(&packs).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
++            all.sort();
++            all
++        }
++    };
++    let out = dir.join(MERGED);
++    // what was put together last time, gone first: a song or model left over from a pack now off would stay
++    // (on the PS5 remove_dir_all leaves the folder whole, so it's emptied one file at a time too)
++    let _ = std::fs::remove_dir_all(&out);
++    empty_tree(&out);
++    let mut sources = vec![dir.join("romfs")];
++    sources.extend(names.iter().map(|name| packs.join(name).join("romfs")));
++    let mut count = 0;
++    for source in sources.iter().filter(|source| source.is_dir()) {
++        count += link_tree(source, &out.join("romfs"));
++    }
++    // patches and stubs stay loose, as they were
++    link_tree(&dir.join("romfs_ext"), &out.join("romfs_ext"));
++    for name in &names {
++        link_tree(&packs.join(name).join("romfs_ext"), &out.join("romfs_ext"));
++    }
++    log::info!("mods: packs in use {:?}, {count} files", names);
++    Some(out)
++}
++
++/// every file and folder under a folder deleted, by plain paths
++fn empty_tree(dir: &Path) {
++    let Ok(entries) = std::fs::read_dir(dir) else { return };
++    for entry in entries.flatten() {
++        let path = entry.path();
++        if path.is_dir() {
++            empty_tree(&path);
++            let _ = std::fs::remove_dir(&path);
++        } else if let Err(error) = std::fs::remove_file(&path) {
++            log::warn!("mods: couldn't delete {}: {error}", path.display());
++        }
++    }
++}
++
++fn link_tree(from: &Path, to: &Path) -> usize {
++    let Ok(entries) = std::fs::read_dir(from) else { return 0 };
++    let _ = std::fs::create_dir_all(to);
++    let mut count = 0;
++    for entry in entries.flatten() {
++        let (source, target) = (entry.path(), to.join(entry.file_name()));
++        if source.is_dir() {
++            count += link_tree(&source, &target);
++        } else {
++            let _ = std::fs::remove_file(&target);
++            if std::fs::hard_link(&source, &target).is_err() && std::fs::copy(&source, &target).is_err() {
++                log::warn!("mods: couldn't use {}", source.display());
++                continue;
++            }
++            count += 1;
++        }
++    }
++    count
++}
++
+ /// files changing a title's code, each in the mod's folder or its exefs folder
+ const CODE: [&str; 3] = ["code.bin", "code.ips", "code.bps"];
+ 
+@@ -28,7 +114,7 @@
+ /// does the title's mods folder hold a mod
+ pub fn present(data_dir: &Path, program_id: u64) -> bool {
+     let dir = dir(data_dir, program_id);
+-    let files = ["romfs", "romfs_ext"].iter().any(|part| std::fs::read_dir(dir.join(part)).is_ok_and(|mut entries| entries.next().is_some()));
++    let files = ["romfs", "romfs_ext", PACKS].iter().any(|part| std::fs::read_dir(dir.join(part)).is_ok_and(|mut entries| entries.next().is_some()));
+     files || CODE.iter().any(|name| find(&dir, name).is_some()) || dir.join(EXHEADER).is_file()
+ }
+ 
+@@ -122,7 +208,9 @@
+         log::info!("mods: the game's exheader is {}", dir.join(EXHEADER).display());
+         title.exheader = exheader;
+     }
+-    match title.lay_mods(&dir) {
++    // the packs in use and the loose romfs put together, when there are packs
++    let files = merged(&dir).unwrap_or_else(|| dir.clone());
++    match title.lay_mods(&files) {
+         Ok(Some(changes)) => log::info!(
+             "mods from {}: {} files replaced, {} added, {} patched, {} removed",
+             dir.display(),
+@@ -136,7 +224,7 @@
+     }
+     // and over the update's files, a game reads those besides its own
+     if let Some(update) = title.update_mut() {
+-        match update.title.lay_mods(&dir) {
++        match update.title.lay_mods(&files) {
+             Ok(Some(changes)) => log::info!(
+                 "mods over the update's files: {} replaced, {} added, {} patched, {} removed",
+                 changes.replaced,
+--- a/crates/zakuro-core/src/recompiled.rs
++++ b/crates/zakuro-core/src/recompiled.rs
+@@ -18,6 +18,11 @@
+ /// the lib `3dsrecomp build` installed for a title, if any
+ pub fn installed(program_id: u64) -> Option<std::path::PathBuf> {
+     recomp_abi::installed(program_id)
++}
++
++/// where a title's lib goes to be found, whether there's one yet or not
++pub fn place(program_id: u64) -> Option<std::path::PathBuf> {
++    Some(recomp_abi::library_dir()?.join(recomp_abi::library_name(program_id)))
+ }
+ 
+ /// is the lib at path worth rebuilding, from an older 3dsrecomp than this build has or not running at all
+--- a/crates/zakuro-core/src/services/fs.rs
++++ b/crates/zakuro-core/src/services/fs.rs
+@@ -19,6 +19,9 @@
+ pub const ARCHIVE_SHARED_EXTDATA: u32 = 0x0000_0007;
+ pub const ARCHIVE_SYSTEM_SAVEDATA: u32 = 0x0000_0008;
+ pub const ARCHIVE_SDMC: u32 = 0x0000_0009;
++/// the DSi-side NAND partitions for photos and sounds, which system apps like Face Raiders read pictures from
++pub const ARCHIVE_TWL_PHOTO: u32 = 0x5678_90AC;
++pub const ARCHIVE_TWL_SOUND: u32 = 0x5678_90AD;
+ /// title access, reaches an NCCH by program id instead of the implicit self that ARCHIVE_SELF_NCCH gives
+ pub const ARCHIVE_NCCH: u32 = 0x2345_678A;
+ 
+@@ -206,6 +209,11 @@
+     pub priority: u32,
+     /// the tick each medium (the game's and the SD card) is busy till, a medium reads one request after another
+     pub busy_until: [u64; 2],
++    /// where in the game's RomFS it read lately, oldest first: a tool on top maps them to the files it reads
++    /// (games that read their RomFS as one archive open nothing else Zakuro could name)
++    #[serde(skip)]
++    /// and whether thru a mod's layered image (a state saved w/o the mod keeps reading the game's own)
++    pub romfs_reads: std::collections::VecDeque<(u64, bool)>,
+ }
+ 
+ impl Default for FsState {
+@@ -219,6 +227,7 @@
+             directories: HashMap::new(),
+             next_directory: 0,
+             busy_until: [0; 2],
++            romfs_reads: std::collections::VecDeque::new(),
+             priority: 0,
+         }
+     }
+@@ -298,6 +307,8 @@
+             Some(HostArchive::system_save_data(base, id))
+         }
+         ARCHIVE_SDMC => Some(HostArchive::sdmc(base)),
++        ARCHIVE_TWL_PHOTO => Some(HostArchive::at(base.join("nand/twl-photo"))),
++        ARCHIVE_TWL_SOUND => Some(HostArchive::at(base.join("nand/twl-sound"))),
+         _ => None,
+     }
+ }
+@@ -306,8 +317,8 @@
+ /// each kind has its own code, and titles tell "create it" apart from "it's broken" by exactly which one comes back
+ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<HostArchive, ResultCode> {
+     let archive = host_archive_for(system, archive_id, path).ok_or(errors::FS_NOT_FOUND)?;
+-    if archive_id == ARCHIVE_SDMC {
+-        // the SD card is just there
++    if matches!(archive_id, ARCHIVE_SDMC | ARCHIVE_TWL_PHOTO | ARCHIVE_TWL_SOUND) {
++        // the SD card and the TWL partitions are just there
+         let _ = std::fs::create_dir_all(archive.resolve("").unwrap_or_default());
+         return Ok(archive);
+     }
+@@ -576,6 +587,29 @@
+             true
+         }
+ 
++        // CreateSystemSaveData, the old form (save id low, total size, block size, dirs, files,
++        //   dir buckets, file buckets, duplicate data), always on NAND. system apps make their
++        //   system save with it the first time they run
++        0x0810 => {
++            let save_id = buffer.get(&mut system.memory, 1);
++            let info = FormatInfo {
++                total_size: buffer.get(&mut system.memory, 2),
++                directories: buffer.get(&mut system.memory, 4),
++                files: buffer.get(&mut system.memory, 5),
++                duplicate_data: buffer.get(&mut system.memory, 8) & 0xFF != 0,
++            };
++            let path: Vec<u8> = [0u32, save_id].iter().flat_map(|w| w.to_le_bytes()).collect();
++            let result = match host_archive_for(system, ARCHIVE_SYSTEM_SAVEDATA, &path) {
++                // making one that is already there leaves its contents alone
++                Some(archive) if archive.exists() => Ok(()),
++                Some(archive) => archive.format(info),
++                None => Err(errors::FS_INVALID_PATH),
++            };
++            log::debug!("fs: create system save data 0x{save_id:08X} with {info:?} -> {result:?}");
++            reply_result(system, buffer, command, result);
++            true
++        }
++
+         // FormatSaveData(archive id, path type, path size, block size, dirs, files, dir buckets, file buckets, duplicate data, <path>)
+         0x084C => {
+             let archive_id = buffer.get(&mut system.memory, 1);
+@@ -782,6 +816,13 @@
+             let size = buffer.get(&mut system.memory, 3);
+             let dest = buffer.get(&mut system.memory, 5);
+             log::trace!("fs: file {file_id} read offset 0x{offset:X} size 0x{size:X}");
++            if system.services.fs.files.get(&file_id).is_some_and(|file| file.path.starts_with("romfs:") || file.path.starts_with("patch:")) {
++                let reads = &mut system.services.fs.romfs_reads;
++                if reads.len() >= 256 {
++                    reads.pop_front();
++                }
++                reads.push_back((offset, matches!(backing, Some(FileBacking::Layered(..)))));
++            }
+ 
+             let read = read_file(system, file_id, offset, size, dest);
+             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
+@@ -1153,13 +1194,16 @@
+                 return 0;
+             }
+             let count = (size as u64).min(total - offset) as usize;
+-            let start = (base + offset) as usize;
+-            let Some(slice) = image.data().get(start..start + count) else {
++            let Some(start) = base.checked_add(offset).and_then(|n| usize::try_from(n).ok()) else { return 0; };
++            if start > image.len() || count > image.len() - start {
+                 log::warn!("fs: read past the end of the ROM image");
+                 return 0;
+-            };
+-            // copy thru a temp so the borrow of title doesn't overlap the mutable borrow of memory (borrowck things)
+-            let data = slice.to_vec();
++            }
++            let mut data = vec![0u8; count];
++            if let Err(error) = image.read_range(start, &mut data) {
++                log::warn!("fs: card read failed: {error}");
++                return 0;
++            }
+             system.write_from_service(dest, &data);
+             count as u32
+         }
+--- a/crates/zakuro-core/src/services/hid.rs
++++ b/crates/zakuro-core/src/services/hid.rs
+@@ -1,6 +1,7 @@
+ //! hid:USER, buttons, circle pad, touch screen and motion sensors
+ 
+ 
++use std::sync::atomic::{AtomicU8, Ordering};
+ use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
+ use crate::kernel::object::{KObject, SharedMemory};
+ use crate::kernel::sync::ResetType;
+@@ -23,8 +24,29 @@
+ /// what the gyroscope reads for one degree a second, what
+ /// GetGyroscopeLowRawToDpsCoefficient tells titles
+ const GYROSCOPE_PER_DPS: f32 = 14.375;
++/// the unit point GetGyroscopeLowCalibrateParam gives each axis, what other emulators report and titles expect
++const GYROSCOPE_UNIT: i16 = 6700;
+ /// how often the sensors get read, once a frame
+ const SAMPLE_RATE: f32 = 60.0;
++/// how the frontend aims for titles that aim by turning the console: the C stick's speed at full lean, in degrees
++/// a second, and how fast the computer itself is turning right and up, in radians a second, from its own gyroscope
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct Aim {
++    pub stick_speed: f32,
++    pub device_turn: [f32; 2],
++}
++
++pub const DEFAULT_STICK_SPEED: f32 = 270.0;
++
++pub static AIM: std::sync::Mutex<Aim> = std::sync::Mutex::new(Aim { stick_speed: DEFAULT_STICK_SPEED, device_turn: [0.0; 2] });
++/// Values from the current DualSense sample, in 3DS axes, g and degrees/s.
++/// Other frontends keep using the normal simulated motion model.
++#[cfg(feature = "ps5")]
++pub(crate) static CONSOLE_MOTION: std::sync::Mutex<Option<([f32; 3], [f32; 3])>> = std::sync::Mutex::new(None);
++/// how far up or down the C stick can point the console, short of straight up or down
++const LOOK_PITCH_LIMIT: f32 = 1.3;
++/// a little lean on the stick that doesn't turn anything, so a worn stick doesn't drift the view
++const LOOK_DEADZONE: f32 = 0.12;
+ 
+ bitflags::bitflags! {
+     /// button bits exactly like the hardware reports them
+@@ -95,6 +117,15 @@
+     pub reset_ticks: [(u64, u64); 4],
+     /// how the console was turned a frame ago, for how fast it turns
+     pub orientation: Option<Quaternion>,
++    /// where the C stick has turned the console, round the upright axis then up or down, in radians,
++    /// for titles that aim by turning the console, like Face Raiders
++    #[serde(default)]
++    pub look: [f32; 2],
++    /// the part of a reading each sensor owes, it gives more than one a frame
++    #[serde(default)]
++    pub gyroscope_due: f32,
++    #[serde(default)]
++    pub accelerometer_due: f32,
+     pub input: InputState,
+ }
+ 
+@@ -133,9 +164,13 @@
+             buffer.reply(&mut system.memory, 0x0015, &[(14.375f32).to_bits()]);
+             true
+         }
+-        // GetGyroscopeLowCalibrateParam
++        // GetGyroscopeLowCalibrateParam, each axis's zero, plus one unit and minus one unit points as 16 bit values,
++        // what a console's factory calibration gives. all zeros there make titles that scale by them read no turning at all
+         0x0016 => {
+-            buffer.reply(&mut system.memory, 0x0016, &[0, 0, 0, 0, 0]);
++            let axis = [0i16, GYROSCOPE_UNIT, -GYROSCOPE_UNIT];
++            let halves: Vec<u16> = axis.iter().cycle().take(9).map(|&v| v as u16).chain([0]).collect();
++            let words: Vec<u32> = halves.chunks(2).map(|pair| pair[0] as u32 | (pair[1] as u32) << 16).collect();
++            buffer.reply(&mut system.memory, 0x0016, &words);
+             true
+         }
+         // GetSoundVolume
+@@ -307,23 +342,66 @@
+     }
+ 
+     // the sensors report the tilt and how fast it changes, tracked whether they're on or not, titles that turn one on wait for its event
+-    let (gravity, rate) = motion(&mut system.services.hid, input.tilt);
++    // while a title is reading the motion sensors the C stick turns the console, so a controller's right stick
++    // (or a handheld's gyro mapped onto it) can aim. titles that use motion don't read the C stick for anything else
++    let hid = &mut system.services.hid;
++    if hid.gyroscope_users > 0 || hid.accelerometer_users > 0 {
++        let aim = AIM.lock().map(|aim| *aim).unwrap_or(Aim { stick_speed: DEFAULT_STICK_SPEED, device_turn: [0.0; 2] });
++        // a curve, so a little lean aims finely and a full one turns fast
++        let lean = |v: f32| {
++            let v = if v.abs() < LOOK_DEADZONE { 0.0 } else { v.clamp(-1.0, 1.0) };
++            v.signum() * v.abs().powf(1.5)
++        };
++        let speed = aim.stick_speed.to_radians();
++        let dt = 1.0 / SAMPLE_RATE;
++        // right on the stick turns the console right, the way Face Raiders' radar expects
++        let signs = GYROSCOPE_SIGNS.load(Ordering::Relaxed);
++        let flip = |value: f32, bit: u8| if signs & bit == 0 { value } else { -value };
++        // the stick's left and right run the other way from the handheld's own turning, which the player
++        // confirmed against Face Raiders on an ROG Ally X w/ the default mode
++        let turn = flip(-lean(input.c_stick_x) * speed + aim.device_turn[0], 1);
++        let up = flip(lean(input.c_stick_y) * speed + aim.device_turn[1], 2);
++        hid.look[0] = (hid.look[0] + turn * dt) % std::f32::consts::TAU;
++        hid.look[1] = (hid.look[1] + up * dt).clamp(-LOOK_PITCH_LIMIT, LOOK_PITCH_LIMIT);
++    }
++    let [yaw, pitch] = hid.look;
++    let tilt = [input.tilt[0], input.tilt[1] - pitch];
++    let (gravity, rate) = motion(&mut system.services.hid, tilt, yaw);
++    #[cfg(feature = "ps5")]
++    let (gravity, rate) = CONSOLE_MOTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or((gravity, rate));
+     let accelerometer = gravity.map(|g| (g * ONE_G).round().clamp(-32768.0, 32767.0) as i16);
++    // a real gyroscope is never quite still, its readings wobble a unit or so. some titles turn a reading into an axis
++    // to rotate about and stop on one that's exactly zero, so the samples wobble by one unit, back and forth so it
++    // all cancels out and the view never drifts
+     let gyroscope = rate.map(|r| (r * GYROSCOPE_PER_DPS).round().clamp(-32768.0, 32767.0) as i16);
+-    let hid = &system.services.hid;
+-    if hid.accelerometer_users > 0 {
+-        let index = (hid.accelerometer_index + 1) % ACCELEROMETER_SAMPLES;
+-        system.services.hid.accelerometer_index = index;
+-        motion_sample(system, base + ACCELEROMETER_BASE, ACCELEROMETER, index, tick, accelerometer);
++    // as many readings as the sensors give in a frame, a frame's worth of the same turn in each
++    if system.services.hid.accelerometer_users > 0 {
++        let hid = &mut system.services.hid;
++        hid.accelerometer_due += ACCELEROMETER_RATE / SAMPLE_RATE;
++        let count = hid.accelerometer_due.floor();
++        hid.accelerometer_due -= count;
++        for _ in 0..count as u32 {
++            let index = (system.services.hid.accelerometer_index + 1) % ACCELEROMETER_SAMPLES;
++            system.services.hid.accelerometer_index = index;
++            let raw = accelerometer_raw(accelerometer);
++            motion_sample(system, base + ACCELEROMETER_BASE, ACCELEROMETER, index, tick, accelerometer, raw);
++        }
+         if let Some(&event) = objects.get(2) {
+             system.kernel.signal_event(event);
+         }
+     }
+-    let hid = &system.services.hid;
+-    if hid.gyroscope_users > 0 {
+-        let index = (hid.gyroscope_index + 1) % GYROSCOPE_SAMPLES;
+-        system.services.hid.gyroscope_index = index;
+-        motion_sample(system, base + GYROSCOPE_BASE, GYROSCOPE, index, tick, gyroscope);
++    if system.services.hid.gyroscope_users > 0 {
++        let hid = &mut system.services.hid;
++        hid.gyroscope_due += GYROSCOPE_RATE / SAMPLE_RATE;
++        let count = hid.gyroscope_due.floor();
++        hid.gyroscope_due -= count;
++        for _ in 0..count as u32 {
++            let index = (system.services.hid.gyroscope_index + 1) % GYROSCOPE_SAMPLES;
++            system.services.hid.gyroscope_index = index;
++            let wobble = if index % 2 == 0 { 1 } else { -1 };
++            let sample = gyroscope.map(|v| (v as i32 + wobble).clamp(-32768, 32767) as i16);
++            motion_sample(system, base + GYROSCOPE_BASE, GYROSCOPE, index, tick, sample, gyroscope_raw(sample));
++        }
+         if let Some(&event) = objects.get(3) {
+             system.kernel.signal_event(event);
+         }
+@@ -356,14 +434,17 @@
+ /// gravity in g and how fast it turns in degrees a second, both the console's way round
+ /// the console turns about the axis across the tilt's direction and lies upright w/ gravity down its y axis,
+ /// like Citra's motion emulation, which titles were tried w/
+-fn motion(hid: &mut HidState, [x, y]: [f32; 2]) -> ([f32; 3], [f32; 3]) {
++fn motion(hid: &mut HidState, [x, y]: [f32; 2], yaw: f32) -> ([f32; 3], [f32; 3]) {
+     let angle = x.hypot(y);
+-    let q = if angle > 0.0 {
++    let tilt = if angle > 0.0 {
+         let (sin, cos) = (angle / 2.0).sin_cos();
+         [cos, -y / angle * sin, 0.0, x / angle * sin]
+     } else {
+         [1.0, 0.0, 0.0, 0.0]
+     };
++    // turned round the world's upright axis first, then tilted, so turning never moves gravity
++    let (sin, cos) = (yaw / 2.0).sin_cos();
++    let q = multiply([cos, 0.0, sin, 0.0], tilt);
+     let previous = hid.orientation.replace(q).unwrap_or(q);
+     let inverse = inverse(q);
+     let gravity = rotate(inverse, [0.0, -1.0, 0.0]);
+@@ -375,11 +456,46 @@
+     (gravity, rate)
+ }
+ 
++/// which way the controls turn the console, a bit each for left and right and for up and down, flipped live with
++/// F7 while a game runs. the controls are what flip, never the sensors, so the gyroscope always agrees with gravity
++/// starts on left and right flipped, which is how Face Raiders reads them
++pub static GYROSCOPE_SIGNS: AtomicU8 = AtomicU8::new(1);
++
++/// steps to the next of the four ways the controls can turn the console, and names it
++pub fn cycle_gyroscope_signs() -> String {
++    let next = (GYROSCOPE_SIGNS.load(Ordering::Relaxed) + 1) % 4;
++    GYROSCOPE_SIGNS.store(next, Ordering::Relaxed);
++    gyroscope_signs_name()
++}
++
++/// the current way, for the window's title
++pub fn gyroscope_signs_name() -> String {
++    let signs = GYROSCOPE_SIGNS.load(Ordering::Relaxed);
++    let sign = |bit: u8| if signs & bit == 0 { '+' } else { '-' };
++    format!("aim mode {} (turn {}, up/down {})", signs + 1, sign(1), sign(2))
++}
++
++/// how often the console's sensors report, a second, the gyroscope's and the accelerometer's.
++/// titles that add up the gyroscope's readings expect this many of them, fewer turn the view too little
++const GYROSCOPE_RATE: f32 = 101.0;
++const ACCELEROMETER_RATE: f32 = 104.0;
++
++/// the raw readings kept next to each ring, which the console keeps in the sensor chip's own axes:
++/// the accelerometer's x, z, y doubled with x and z the other way, the gyroscope's x, z, y with y the other way
++fn accelerometer_raw([x, y, z]: [i16; 3]) -> [i16; 3] {
++    let double = |v: i16| v.saturating_mul(2);
++    [double(x).saturating_neg(), double(z).saturating_neg(), double(y)]
++}
++
++fn gyroscope_raw([x, y, z]: [i16; 3]) -> [i16; 3] {
++    [x, z, y.saturating_neg()]
++}
++
+ /// writes a motion sensor's sample as both its raw one and entry index
+-fn motion_sample(system: &mut System, section: u32, which: usize, index: u32, tick: u64, sample: [i16; 3]) {
++fn motion_sample(system: &mut System, section: u32, which: usize, index: u32, tick: u64, sample: [i16; 3], raw: [i16; 3]) {
+     write_section_header(system, section, which, index, tick);
+-    for at in [section + 0x18, section + MOTION_ENTRIES + index * 6] {
+-        for (i, value) in sample.iter().enumerate() {
++    for (at, values) in [(section + 0x18, raw), (section + MOTION_ENTRIES + index * 6, sample)] {
++        for (i, value) in values.iter().enumerate() {
+             put16(system, at + i as u32 * 2, *value as u16);
+         }
+     }
+@@ -397,7 +513,7 @@
+     #[test]
+     fn untilted_the_console_reads_upright_and_still() {
+         let mut hid = HidState::default();
+-        let (gravity, rate) = motion(&mut hid, [0.0, 0.0]);
++        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], 0.0);
+         assert!(close(gravity, [0.0, -1.0, 0.0]));
+         assert!(close(rate, [0.0, 0.0, 0.0]));
+     }
+@@ -407,13 +523,13 @@
+     fn a_tilt_moves_gravity_and_holding_it_stops_the_turning() {
+         let quarter = std::f32::consts::FRAC_PI_2;
+         let mut hid = HidState::default();
+-        motion(&mut hid, [quarter, 0.0]);
+-        let (gravity, rate) = motion(&mut hid, [quarter, 0.0]);
++        motion(&mut hid, [quarter, 0.0], 0.0);
++        let (gravity, rate) = motion(&mut hid, [quarter, 0.0], 0.0);
+         assert!(close(gravity, [-1.0, 0.0, 0.0]) || close(gravity, [1.0, 0.0, 0.0]), "{gravity:?}");
+         assert!(close(rate, [0.0, 0.0, 0.0]));
+         let mut hid = HidState::default();
+-        motion(&mut hid, [0.0, quarter]);
+-        let (gravity, _) = motion(&mut hid, [0.0, quarter]);
++        motion(&mut hid, [0.0, quarter], 0.0);
++        let (gravity, _) = motion(&mut hid, [0.0, quarter], 0.0);
+         assert!(close(gravity, [0.0, 0.0, -1.0]) || close(gravity, [0.0, 0.0, 1.0]), "{gravity:?}");
+     }
+ 
+@@ -421,12 +537,32 @@
+     #[test]
+     fn tilting_turns_as_fast_as_the_tilt_changes() {
+         let mut hid = HidState::default();
+-        motion(&mut hid, [0.0, 0.0]);
++        motion(&mut hid, [0.0, 0.0], 0.0);
+         let step = 0.01f32;
+-        let (_, rate) = motion(&mut hid, [step, 0.0]);
++        let (_, rate) = motion(&mut hid, [step, 0.0], 0.0);
+         let expected = step.to_degrees() * SAMPLE_RATE;
+         let speed = rate.iter().map(|r| r * r).sum::<f32>().sqrt();
+         assert!((speed - expected).abs() < expected * 0.01, "{speed} against {expected}");
+         assert!(rate[0].abs() < 1e-3 && rate[1].abs() < 1e-3, "{rate:?}");
+     }
+-}
++
++    /// turning round on the spot reads as a turn about the upright axis and leaves gravity alone
++    #[test]
++    fn turning_round_turns_about_the_upright_axis() {
++        let step = 0.05;
++        let mut hid = HidState::default();
++        motion(&mut hid, [0.0, 0.0], 0.0);
++        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], step);
++        assert!(close(gravity, [0.0, -1.0, 0.0]), "{gravity:?}");
++        let expected = step.to_degrees() * SAMPLE_RATE;
++        assert!((rate[1].abs() - expected).abs() < 1.0, "{rate:?}");
++        assert!(rate[0].abs() < 1e-2 && rate[2].abs() < 1e-2, "{rate:?}");
++    }
++
++    /// the raw readings are in the sensor chip's own axes, the rings in the console's
++    #[test]
++    fn the_raw_readings_are_in_the_chips_axes() {
++        assert_eq!(accelerometer_raw([1, 2, 3]), [-2, -6, 4]);
++        assert_eq!(gyroscope_raw([1, 2, 3]), [1, 3, -2]);
++    }
++}
+--- a/crates/zakuro-fs/src/layered.rs
++++ b/crates/zakuro-fs/src/layered.rs
+@@ -76,6 +76,11 @@
+             return Ok(None);
+         }
+         Ok(Some(tree.layout(romfs, changes)))
++    }
++
++    /// its header and metadata tables, a level 3 image's start: what's where in it
++    pub fn meta(&self) -> &[u8] {
++        &self.meta
+     }
+ 
+     /// how many bytes the layered image has
+--- a/crates/zakuro-fs/src/lib.rs
++++ b/crates/zakuro-fs/src/lib.rs
+@@ -1,6 +1,7 @@
+ //! ROM container parsing, NCSD cartridge images, CIA archives, NCCH partitions, ExeFS,
+ //! RomFS and the BLZ compression the CTR SDK applies to .code
+ 
++mod card;
+ pub mod cia;
+ pub mod dlp;
+ pub mod exefs;
+@@ -81,15 +82,20 @@
+     PatchMismatch,
+ }
+ 
+-/// a memory mapped ROM file, games are up to 4 GiB so nothing gets read eagerly
++enum Storage {
++    Mapped(Mmap),
++    Card(card::Card),
++}
++
++/// A mapped image or an Alola cartridge with a bounded boot window.
+ pub struct RomImage {
+     path: PathBuf,
+-    map: Mmap,
++    storage: Storage,
+ }
+ 
+ impl std::fmt::Debug for RomImage {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        f.debug_struct("RomImage").field("path", &self.path).field("len", &self.map.len()).finish()
++        f.debug_struct("RomImage").field("path", &self.path).field("len", &self.len()).finish()
+     }
+ }
+ 
+@@ -97,25 +103,70 @@
+     pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
+         let path = path.as_ref().to_path_buf();
+         let file = std::fs::File::open(&path)?;
++        // the PS5's struct stat is FreeBSD 11's and Rust's std reads FreeBSD 12's, so the size Mmap::map asks the
++        // file for is wrong there: it's measured by seeking to the end, and the file read in when mapping it fails
++        #[cfg(target_os = "freebsd")]
++        let map = {
++            use std::io::{Read, Seek, SeekFrom};
++            let mut file = file;
++            let len = usize::try_from(file.seek(SeekFrom::End(0))?).map_err(|_| std::io::Error::other("the ROM is too large"))?;
++            match unsafe { memmap2::MmapOptions::new().len(len).map(&file) } {
++                Ok(map) => map,
++                Err(_) => {
++                    let mut copy = memmap2::MmapOptions::new().len(len).map_anon()?;
++                    file.seek(SeekFrom::Start(0))?;
++                    file.read_exact(&mut copy)?;
++                    copy.make_read_only()?
++                }
++            }
++        };
+         // safe bc the ROM is a regular file we only ever read
++        #[cfg(not(target_os = "freebsd"))]
+         let map = unsafe { Mmap::map(&file)? };
+-        Ok(RomImage { path, map })
++        Ok(RomImage { path, storage: Storage::Mapped(map) })
++    }
++
++    /// Dedicated Alola PS5 profile. Assets past the resident cartridge prefix
++    /// are served by read_range, never a multi-gigabyte allocation.
++    pub fn open_card(path: &Path) -> Result<Self, FsError> {
++        let card = card::Card::open(path)?;
++        Ok(Self { path: path.to_owned(), storage: Storage::Card(card) })
++    }
++
++    pub fn read_range(&self, start: usize, out: &mut [u8]) -> std::io::Result<()> {
++        match &self.storage {
++            Storage::Card(card) => card.read(start, out),
++            Storage::Mapped(map) => {
++                let src = map.get(start..).and_then(|tail| tail.get(..out.len()))
++                    .ok_or(std::io::ErrorKind::UnexpectedEof)?;
++                out.copy_from_slice(src);
++                Ok(())
++            }
++        }
+     }
+ 
+     pub fn path(&self) -> &Path {
+         &self.path
+     }
+ 
++    /// Resident bytes. On a streamed card this covers the executable,
++    /// directory and headers only. Use read_range for raw game asset reads.
+     pub fn data(&self) -> &[u8] {
+-        &self.map
++        match &self.storage {
++            Storage::Mapped(map) => map,
++            Storage::Card(card) => &card.boot,
++        }
+     }
+ 
+     pub fn len(&self) -> usize {
+-        self.map.len()
++        match &self.storage {
++            Storage::Mapped(map) => map.len(),
++            Storage::Card(card) => card.len,
++        }
+     }
+ 
+     pub fn is_empty(&self) -> bool {
+-        self.map.is_empty()
++        self.len() == 0
+     }
+ }
+ 
+@@ -206,6 +257,38 @@
+ }
+ 
+ impl Title {
++    pub fn load_alola_card(path: &Path) -> Result<Title, FsError> {
++        let image = Arc::new(RomImage::open_card(path)?);
++        let data = image.data();
++        let (offset, length) = if Ncsd::detect(data) {
++            let partition = Ncsd::parse(data)?.executable_partition()?;
++            (partition.offset, partition.size)
++        } else if Cia::detect(data) {
++            Cia::parse(data)?.executable().ok_or(FsError::NoExecutablePartition)?
++        } else if NcchHeader::detect(data) {
++            (0, image.len() as u64)
++        } else {
++            return Err(FsError::UnknownFormat);
++        };
++        let limit = offset.checked_add(length).ok_or(FsError::NoExecutablePartition)?;
++        let part = data.get(offset as usize..).ok_or(FsError::NoExecutablePartition)?;
++        if limit > image.len() as u64 || length < 0x600 || part.len() < 0x600 {
++            return Err(FsError::NoExecutablePartition);
++        }
++        let header = NcchHeader::parse(part)?;
++        let end = offset.checked_add(header.exefs_offset)
++            .and_then(|p| p.checked_add(header.exefs_size)).ok_or(FsError::NoExecutablePartition)?;
++        if header.exefs_offset < 0x600 || header.exefs_size < 0x200 || end > data.len() as u64 || end > limit {
++            return Err(FsError::BadRomFs("invalid executable or outside the console boot window"));
++        }
++        let assets_end = offset.checked_add(header.romfs_offset)
++            .and_then(|p| p.checked_add(header.romfs_size)).ok_or(FsError::NoExecutablePartition)?;
++        if !header.has_romfs() || offset + header.romfs_offset < end || assets_end > limit {
++            return Err(FsError::BadRomFs("missing or truncated game data"));
++        }
++        Title::from_image(image, offset)
++    }
++
+     pub fn load(path: impl AsRef<Path>) -> Result<Title, FsError> {
+         let image = Arc::new(RomImage::open(path)?);
+         let data = image.data();
+@@ -298,6 +381,9 @@
+ 
+     /// lays the mod in dir over the RomFS, returns what it changed if it changed anything
+     pub fn lay_mods(&mut self, dir: &Path) -> Result<Option<layered::Changes>, FsError> {
++        if matches!(&self.image.storage, Storage::Card(_)) {
++            return Ok(None);
++        }
+         let Some(romfs) = &self.romfs else {
+             return Ok(None);
+         };
+--- a/crates/zakuro-gpu/shaders/present.frag
++++ b/crates/zakuro-gpu/shaders/present.frag
+@@ -60,7 +60,26 @@
+     return sum / float(taps.x * taps.y);
+ }
+ 
++// a backdrop for the space around the screens (mode 3): the screen blurred a lot and darkened
++vec3 backdrop(sampler2D image, vec4 area, vec4 bounds) {
++    vec2 at = area.xy + uv * area.zw;
++    vec2 step = area.zw * 0.035;
++    vec3 sum = vec3(0.0);
++    for (int y = -3; y <= 3; y++) {
++        for (int x = -3; x <= 3; x++) {
++            sum += texture(image, clamp(at + vec2(x, y) * step, bounds.xy, bounds.zw)).rgb;
++        }
++    }
++    return sum / 49.0 * 0.4;
++}
++
+ void main() {
++#ifndef STEREO
++    if (crop.mode == 3) {
++        colour = vec4(backdrop(screen, crop.area, crop.bounds), 1.0);
++        return;
++    }
++#endif
+ #ifdef STEREO
+     vec3 left = shown(screen, crop.area, crop.bounds);
+     vec3 right = shown(right_eye, crop.right_area, crop.right_bounds);
+--- a/crates/zakuro-gpu/src/backend/mod.rs
++++ b/crates/zakuro-gpu/src/backend/mod.rs
+@@ -98,6 +98,73 @@
+     BottomOnly,
+     /// the top screen big, the bottom one small at its lower right
+     LargeTop,
++    /// the top screen big, the bottom one smaller and centered under it, which leaves both sides of a wide screen
++    /// free for a phone's touch controls
++    TallTop,
++    /// the top screen alone, w/ the bottom one small over its lower right corner
++    TopWithInset,
++    /// the top screen alone, w/ the part of the bottom one set_bottom_piece names drawn where it says over it
++    TopWithPiece,
++}
++
++/// a part of the bottom screen shown over the top one, both as fractions: from is x, y, width and height in the
++/// bottom screen, to is where it goes in the top screen's picture
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct BottomPiece {
++    pub from: [f32; 4],
++    pub to: [f32; 4],
++}
++
++static BOTTOM_PIECE: std::sync::Mutex<Option<BottomPiece>> = std::sync::Mutex::new(None);
++
++/// the part of the bottom screen TopWithPiece shows from now on, none shows the top screen alone
++pub fn set_bottom_piece(piece: Option<BottomPiece>) {
++    *BOTTOM_PIECE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = piece;
++}
++
++static AREA: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([0.0, 0.0, 1.0, 1.0]);
++
++/// the part of the window the screens go in from now on, x, y, width and height as fractions of it: a phone held
++/// upright keeps its lower part for the touch controls
++pub fn set_area(area: [f32; 4]) {
++    *AREA.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = area;
++}
++
++pub fn area() -> [f32; 4] {
++    *AREA.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++static BACKDROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// the space around the screens filled w/ them blurred and darkened, out to the window's left and right edges, instead of black
++pub fn set_backdrop(on: bool) {
++    BACKDROP.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub fn backdrop() -> bool {
++    BACKDROP.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// where the backdrops go: the leftmost screen's stretched to the window's left edge, the rightmost one's to its right,
++/// each the window's full height
++pub fn backdrops(places: &[(Viewport, Shown)], window_width: f32, window_height: f32) -> Vec<(Viewport, Shown)> {
++    let leftmost = places.iter().min_by(|a, b| a.0.x.total_cmp(&b.0.x));
++    let rightmost = places.iter().max_by(|a, b| (a.0.x + a.0.width).total_cmp(&(b.0.x + b.0.width)));
++    let (Some(&(left, left_shown)), Some(&(right, right_shown))) = (leftmost, rightmost) else { return Vec::new() };
++    if left_shown == right_shown {
++        let whole = Viewport { x: 0.0, y: 0.0, width: window_width, height: window_height };
++        return vec![(whole, left_shown)];
++    }
++    // the two meet between them
++    let middle = (left.x + left.width + right.x) / 2.0;
++    vec![
++        (Viewport { x: 0.0, y: 0.0, width: middle, height: window_height }, left_shown),
++        (Viewport { x: middle, y: 0.0, width: window_width - middle, height: window_height }, right_shown),
++    ]
++}
++
++pub fn bottom_piece() -> Option<BottomPiece> {
++    *BOTTOM_PIECE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+ }
+ 
+ /// the orientation of both screens, north is up
+@@ -160,8 +227,9 @@
+         match self {
+             ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
+             ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
+-            ScreenLayout::TopOnly => (top_width, 240.0),
++            ScreenLayout::TopOnly | ScreenLayout::TopWithInset | ScreenLayout::TopWithPiece => (top_width, 240.0),
+             ScreenLayout::BottomOnly => (320.0, 240.0),
++            ScreenLayout::TallTop => (top_width.max(320.0 * TALL_TOP_BOTTOM), 240.0 + 240.0 * TALL_TOP_BOTTOM),
+             ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
+         }
+     }
+@@ -171,13 +239,29 @@
+ /// a wider one shows a game that a widescreen code makes draw a wider scene into the same 400x240
+ pub const TOP_WIDTH: f32 = 400.0;
+ 
++/// how big the bottom screen shows over the top one's corner, of the console's size
++const INSET_SCALE: f32 = 0.34;
++
++/// how big the bottom screen shows under TallTop's top one, of the console's size
++const TALL_TOP_BOTTOM: f32 = 0.62;
++
+ /// the bottom screen's size next to the big top one, half the console's
+ const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
+ 
+ /// figures out where the screens go in a window, keeping the 3DS's aspect ratio (or the top screen top_w wide),
+ /// rotating and centering them, scaled by a whole number when integer asks and the window has room
+ /// a screen that doesn't show has no place
++/// they keep to the part of the window set_area says
+ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_w: f32, integer: bool) -> (Option<Viewport>, Option<Viewport>) {
++    let [x, y, width, height] = area();
++    let (x, y) = ((window_width as f32 * x).floor(), (window_height as f32 * y).floor());
++    let (width, height) = ((window_width as f32 * width) as u32, (window_height as f32 * height) as u32);
++    let (top, bottom) = layout_in(width.max(1), height.max(1), arrangement, orientation, top_w, integer);
++    let moved = |viewport: Viewport| Viewport { x: viewport.x + x, y: viewport.y + y, ..viewport };
++    (top.map(moved), bottom.map(moved))
++}
++
++fn layout_in(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_w: f32, integer: bool) -> (Option<Viewport>, Option<Viewport>) {
+     let (layout_width, layout_height) = arrangement.size_f(top_w);
+     let (total_width, total_height) = if matches!(orientation, ScreenOrientation::East | ScreenOrientation::West) {
+         (layout_height, layout_width)
+@@ -203,6 +287,12 @@
+             y: 240.0 * scale,
+             width: 320.0 * scale,
+             height: 240.0 * scale,
++        }),
++        ScreenLayout::TallTop => Some(Viewport {
++            x: (layout_width - 320.0 * TALL_TOP_BOTTOM) / 2.0 * scale,
++            y: 240.0 * scale,
++            width: 320.0 * TALL_TOP_BOTTOM * scale,
++            height: 240.0 * TALL_TOP_BOTTOM * scale,
+         }),
+         ScreenLayout::SideBySide => Some(Viewport {
+             x: top_w * scale,
+@@ -223,6 +313,21 @@
+             })
+         }
+         ScreenLayout::TopOnly => None,
++        ScreenLayout::TopWithPiece => bottom_piece().map(|piece| {
++            let [x, y, width, height] = piece.to;
++            Viewport { x: x * top_w * scale, y: y * 240.0 * scale, width: width * top_w * scale, height: height * 240.0 * scale }
++        }),
++        ScreenLayout::TopWithInset => {
++            // a third of the top screen's height, a little in from its corner
++            let small = scale * INSET_SCALE;
++            let margin = 6.0 * scale;
++            Some(Viewport {
++                x: top_w * scale - 320.0 * small - margin,
++                y: 240.0 * scale - 240.0 * small - margin,
++                width: 320.0 * small,
++                height: 240.0 * small,
++            })
++        }
+         ScreenLayout::BottomOnly => Some(Viewport {
+             x: 0.0,
+             y: 0.0,
+@@ -383,6 +488,16 @@
+     }
+ 
+     #[test]
++    fn the_inset_sits_in_the_top_screens_lower_right() {
++        let (top, bottom) = layout(1920, 1080, ScreenLayout::TopWithInset, ScreenOrientation::North, 240.0 * 16.0 / 9.0, false);
++        let (top, bottom) = (top.unwrap(), bottom.unwrap());
++        assert!((top.width - 1920.0).abs() < 1.0 && (top.height - 1080.0).abs() < 1.0, "{top:?}");
++        assert!(bottom.x + bottom.width <= top.x + top.width && bottom.y + bottom.height <= top.y + top.height, "{bottom:?}");
++        assert!(bottom.x > top.width / 2.0 && bottom.y > top.height / 2.0, "{bottom:?}");
++        assert!((bottom.width / bottom.height - 320.0 / 240.0).abs() < 1e-3);
++    }
++
++    #[test]
+     fn layout_keeps_the_aspect_ratio_and_centers() {
+         // a window exactly 400x480 needs no scaling or offset
+         let (top, bottom) = layout(400, 480, ScreenLayout::Stacked, ScreenOrientation::North, TOP_WIDTH, false);
+--- a/crates/zakuro-gpu/src/backend/vulkan.rs
++++ b/crates/zakuro-gpu/src/backend/vulkan.rs
+@@ -123,6 +123,8 @@
+     overlay: Option<OverlayPainter>,
+     window: (u32, u32),
+     arrangement: ScreenLayout,
++    /// Optional host-specified screen rectangles, in swapchain pixels.
++    screen_rects: Option<[Option<Viewport>; 2]>,
+     orientation: ScreenOrientation,
+     top_width: f32,
+     filter: ScreenFilter,
+@@ -130,9 +132,50 @@
+     stereo: Stereo,
+     /// set when the swapchain no longer matches the window
+     stale: bool,
++    /// the window's surface is gone (Android takes it when the app's left), nothing's shown till resume gives one back
++    lost: bool,
+ }
+ 
+ impl VulkanPresenter {
++    pub fn set_screen_rects(&mut self, rects: Option<[Option<Viewport>; 2]>) {
++        self.screen_rects = rects;
++    }
++
++    /// lets go of the window's surface and what's made from it, keeping the device and what the renderer has on it
++    pub fn suspend(&mut self) {
++        if self.lost {
++            return;
++        }
++        unsafe {
++            let _ = self.device.device_wait_idle();
++            self.destroy_swapchain_resources();
++            if self.swapchain != vk::SwapchainKHR::null() {
++                self.swapchain_device.destroy_swapchain(self.swapchain, None);
++                self.swapchain = vk::SwapchainKHR::null();
++            }
++            self.surface_instance.destroy_surface(self.surface, None);
++        }
++        self.surface = vk::SurfaceKHR::null();
++        self.lost = true;
++    }
++
++    /// shows in window again, whose surface is a new one
++    /// the size of the picture it shows, in pixels: what an overlay's coordinates are in
++    pub fn size(&self) -> (u32, u32) {
++        (self.extent.width, self.extent.height)
++    }
++
++    pub fn resume(&mut self, window: &(impl HasDisplayHandle + HasWindowHandle), size: (u32, u32)) -> Result<(), PresentError> {
++        self.suspend();
++        let display = window.display_handle().map_err(|e| fail(format!("no display handle: {e}")))?;
++        let handle = window.window_handle().map_err(|e| fail(format!("no window handle: {e}")))?;
++        self.surface = unsafe { ash_window::create_surface(&self._entry, &self.instance, display.as_raw(), handle.as_raw(), None) }
++            .map_err(vk_fail("creating the surface"))?;
++        self.lost = false;
++        self.window = size;
++        self.build_swapchain()
++    }
++
+     pub fn new(
+         window: &(impl HasDisplayHandle + HasWindowHandle),
+         size: (u32, u32),
+@@ -172,7 +215,47 @@
+             )
+         }
+         .map_err(vk_fail("creating the surface"))?;
+-
++        Self::on_surface(entry, instance, surface_instance, surface, size)
++    }
++
++    /// PS5: draws straight to the TV through the platform's own Vulkan driver (PS5_Vulkan's RADV), no window.
++    /// The display part is ported from KongaTime's Kid Icarus Uprising PS5 port (MIT, Zakuro too).
++    ///
++    /// # Safety
++    /// get_instance_proc_addr has to be the driver's, valid for as long as the presenter lives.
++    pub unsafe fn new_direct_display(get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr) -> Result<VulkanPresenter, PresentError> {
++        let entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr }) };
++        let application = vk::ApplicationInfo::default()
++            .application_name(c"Zakuro")
++            .application_version(vk::make_api_version(0, 0, 1, 0))
++            .engine_name(c"Zakuro")
++            .api_version(vk::API_VERSION_1_3);
++        let extensions = [ash::khr::surface::NAME.as_ptr(), ash::khr::display::NAME.as_ptr()];
++        let instance = crate::instance::new(&entry, &application, &extensions).map_err(vk_fail("creating the instance"))?;
++        let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
++        let (surface, size) = direct_display_surface(&entry, &instance)?;
++        Self::on_surface(entry, instance, surface_instance, surface, size)
++    }
++
++    /// new_direct_display from the driver's vkGetInstanceProcAddr as a plain pointer, for crates w/o ash
++    ///
++    /// # Safety
++    /// resolver has to be the driver's vkGetInstanceProcAddr
++    pub unsafe fn new_direct_display_from(resolver: *mut std::ffi::c_void) -> Result<VulkanPresenter, PresentError> {
++        if resolver.is_null() {
++            return Err(fail("no Vulkan driver"));
++        }
++        unsafe { Self::new_direct_display(std::mem::transmute::<*mut std::ffi::c_void, vk::PFN_vkGetInstanceProcAddr>(resolver)) }
++    }
++
++    /// everything past the surface, the same for a window and for a display
++    fn on_surface(
++        entry: ash::Entry,
++        instance: ash::Instance,
++        surface_instance: ash::khr::surface::Instance,
++        surface: vk::SurfaceKHR,
++        size: (u32, u32),
++    ) -> Result<VulkanPresenter, PresentError> {
+         let (physical_device, queue_family) =
+             pick_device(&instance, &surface_instance, surface)?;
+ 
+@@ -402,12 +485,14 @@
+             overlay: Some(overlay),
+             window: size,
+             arrangement: ScreenLayout::default(),
++            screen_rects: None,
+             orientation: ScreenOrientation::default(),
+             top_width: super::TOP_WIDTH,
+             filter: ScreenFilter::default(),
+             integer: false,
+             stereo: Stereo::default(),
+             stale: false,
++            lost: false,
+         };
+ 
+         presenter.build_swapchain()?;
+@@ -477,6 +562,17 @@
+             log::info!("presenting in {} mode, of {}", name(present_mode), all.join(", "));
+         }
+ 
++        // Android reports the turn from the way the display is built, which the program would have to draw turned for:
++        // the system does it when asked for none. And some only take the window's own way of mixing
++        let transform = if capabilities.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) && cfg!(target_os = "android") {
++            vk::SurfaceTransformFlagsKHR::IDENTITY
++        } else {
++            capabilities.current_transform
++        };
++        let alpha = [vk::CompositeAlphaFlagsKHR::OPAQUE, vk::CompositeAlphaFlagsKHR::INHERIT]
++            .into_iter()
++            .find(|&alpha| capabilities.supported_composite_alpha.contains(alpha))
++            .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
+         let old = self.swapchain;
+         let info = vk::SwapchainCreateInfoKHR::default()
+             .surface(self.surface)
+@@ -487,8 +583,8 @@
+             .image_array_layers(1)
+             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+-            .pre_transform(capabilities.current_transform)
+-            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
++            .pre_transform(transform)
++            .composite_alpha(alpha)
+             .present_mode(present_mode)
+             .clipped(true)
+             .old_swapchain(old);
+@@ -754,17 +850,41 @@
+                 vk::SubpassContents::INLINE,
+             );
+             // each screen's set and place in its image
+-            let crop = |index: usize| match sources[index] {
+-                Source::Nothing => None,
+-                Source::Own => Some((self.screens[index].descriptor, WHOLE)),
+-                Source::Gpu(gpu) => {
+-                    let [x, y, width, height] = gpu.area;
+-                    let [left, top, right, bottom] = gpu.bounds;
+-                    Some((self.gpu_sets[self.frame][index], [x, y, width, height, left, top, right, bottom]))
++            let piece = if self.arrangement == ScreenLayout::TopWithPiece { super::bottom_piece() } else { None };
++            let crop = |index: usize| {
++                let found = match sources[index] {
++                    Source::Nothing => None,
++                    Source::Own => Some((self.screens[index].descriptor, WHOLE)),
++                    Source::Gpu(gpu) => {
++                        let [x, y, width, height] = gpu.area;
++                        let [left, top, right, bottom] = gpu.bounds;
++                        Some((self.gpu_sets[self.frame][index], [x, y, width, height, left, top, right, bottom]))
++                    }
++                };
++                // the bottom screen's piece alone, its part of the picture
++                match (found, piece) {
++                    (Some((set, [x, y, width, height, left, top, right, bottom])), Some(piece)) if index == 1 => {
++                        let [fx, fy, fw, fh] = piece.from;
++                        let (x, y, width, height) = (x + fx * width, y + fy * height, fw * width, fh * height);
++                        Some((set, [x, y, width, height, left.max(x), top.max(y), right.min(x + width), bottom.min(y + height)]))
++                    }
++                    (found, _) => found,
+                 }
+             };
+-            let places = place(self.extent.width, self.extent.height, self.arrangement, self.orientation, self.top_width, self.integer, self.stereo, right);
+-            for (viewport, shown) in places {
++            let places = if let Some([top, bottom]) = self.screen_rects.filter(|_| self.stereo.mode == StereoMode::Off) {
++                top.map(|r| (r, Shown::Top)).into_iter().chain(bottom.map(|r| (r, Shown::Bottom))).collect()
++            } else {
++                place(self.extent.width, self.extent.height, self.arrangement, self.orientation, self.top_width, self.integer, self.stereo, right)
++            };
++            // the backdrops first, w/ the screens drawn over them
++            let behind = if super::backdrop() && self.stereo.mode == StereoMode::Off {
++                super::backdrops(&places, self.extent.width as f32, self.extent.height as f32)
++            } else {
++                Vec::new()
++            };
++            let count = behind.len();
++            for (number, (viewport, shown)) in behind.into_iter().chain(places).enumerate() {
++                let blurred = number < count;
+                 let index = match shown {
+                     Shown::Top | Shown::Both => 0,
+                     Shown::Bottom => 1,
+@@ -772,7 +892,8 @@
+                 };
+                 let Some((descriptor, area)) = crop(index) else { continue };
+                 let mut constants: Vec<u8> = area.iter().flat_map(|c| c.to_le_bytes()).collect();
+-                constants.extend_from_slice(&self.filter.mode().to_le_bytes());
++                let mode = if blurred { 3 } else { self.filter.mode() };
++                constants.extend_from_slice(&mode.to_le_bytes());
+                 let (pipeline, layout, set) = if shown == Shown::Both {
+                     // then how the eyes show, and the right eye's place
+                     let Some((_, right)) = crop(2) else { continue };
+@@ -813,6 +934,10 @@
+         right: ScreenImage<'_>,
+         overlay: &Overlay,
+     ) -> Result<(), PresentError> {
++        if self.lost {
++            self.defer(overlay);
++            return Ok(());
++        }
+         if self.stale {
+             // the swapchain no longer matches the window
+             // rebuilding it is what lets a minimized window come back, while minimized the surface has no size,
+@@ -925,6 +1050,8 @@
+ 
+         match result {
+             Ok(false) if !suboptimal => Ok(()),
++            // Android calls every present suboptimal while the display's turned from the way it's built
++            Ok(_) if cfg!(target_os = "android") => Ok(()),
+             Ok(_) => {
+                 self.stale = true;
+                 Ok(())
+@@ -1003,7 +1130,9 @@
+             if self.shared.is_none() {
+                 self.device.destroy_device(None);
+             }
+-            self.surface_instance.destroy_surface(self.surface, None);
++            if !self.lost {
++                self.surface_instance.destroy_surface(self.surface, None);
++            }
+             if self.shared.is_none() {
+                 self.instance.destroy_instance(None);
+             }
+@@ -1013,6 +1142,56 @@
+ }
+ 
+ // setup helpers
++
++/// a surface on the first display a plane can show at its own resolution, closest to 60 Hz
++/// (ported from the Kid Icarus Uprising PS5 port, MIT)
++fn direct_display_surface(entry: &ash::Entry, instance: &ash::Instance) -> Result<(vk::SurfaceKHR, (u32, u32)), PresentError> {
++    let display_api = ash::khr::display::Instance::new(entry, instance);
++    let devices = unsafe { instance.enumerate_physical_devices() }.map_err(vk_fail("enumerating display devices"))?;
++    for physical in devices {
++        let displays = unsafe { display_api.get_physical_device_display_properties(physical) }.map_err(vk_fail("enumerating displays"))?;
++        let planes = unsafe { display_api.get_physical_device_display_plane_properties(physical) }.map_err(vk_fail("enumerating display planes"))?;
++        for properties in displays {
++            if !properties.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
++                continue;
++            }
++            let mut modes = unsafe { display_api.get_display_mode_properties(physical, properties.display) }.map_err(vk_fail("enumerating display modes"))?;
++            modes.sort_by_key(|mode| (mode.parameters.visible_region != properties.physical_resolution, mode.parameters.refresh_rate.abs_diff(60_000)));
++            for (index, plane) in planes.iter().enumerate() {
++                if plane.current_display != vk::DisplayKHR::null() && plane.current_display != properties.display {
++                    continue;
++                }
++                let index = index as u32;
++                let supported = unsafe { display_api.get_display_plane_supported_displays(physical, index) }.map_err(vk_fail("querying displays for plane"))?;
++                if !supported.contains(&properties.display) {
++                    continue;
++                }
++                for mode in &modes {
++                    let extent = mode.parameters.visible_region;
++                    let caps = unsafe { display_api.get_display_plane_capabilities(physical, mode.display_mode, index) }.map_err(vk_fail("querying display plane capabilities"))?;
++                    if !caps.supported_alpha.contains(vk::DisplayPlaneAlphaFlagsKHR::OPAQUE)
++                        || extent.width < caps.min_dst_extent.width || extent.height < caps.min_dst_extent.height
++                        || extent.width > caps.max_dst_extent.width || extent.height > caps.max_dst_extent.height
++                    {
++                        continue;
++                    }
++                    let info = vk::DisplaySurfaceCreateInfoKHR::default()
++                        .display_mode(mode.display_mode)
++                        .plane_index(index)
++                        .plane_stack_index(plane.current_stack_index)
++                        .transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
++                        .global_alpha(1.0)
++                        .alpha_mode(vk::DisplayPlaneAlphaFlagsKHR::OPAQUE)
++                        .image_extent(extent);
++                    let surface = unsafe { display_api.create_display_plane_surface(&info, None) }.map_err(vk_fail("creating the direct display surface"))?;
++                    log::info!("display {}x{} at {} mHz, plane {index}", extent.width, extent.height, mode.parameters.refresh_rate);
++                    return Ok((surface, (extent.width, extent.height)));
++                }
++            }
++        }
++    }
++    Err(fail("no display a plane can show"))
++}
+ 
+ fn pick_device(
+     instance: &ash::Instance,
+@@ -1076,6 +1255,8 @@
+             f.format == vk::Format::B8G8R8A8_UNORM
+                 && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+         })
++        // Android's surfaces have them the other way round
++        .or_else(|| formats.iter().copied().find(|f| f.format == vk::Format::R8G8B8A8_UNORM && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR))
+         .or_else(|| formats.first().copied())
+         .ok_or_else(|| fail("the surface reports no formats"))
+ }
+--- a/crates/zakuro-gpu/src/device.rs
++++ b/crates/zakuro-gpu/src/device.rs
+@@ -18,6 +18,9 @@
+     pub(crate) statistics: bool,
+     /// the blend state draws set as they go
+     pub(crate) dynamic: crate::raster::hardware::Dynamic,
++    /// has it push descriptors, and can it be asked for a pipeline only when its cache has it
++    pub(crate) pushes: bool,
++    pub(crate) cache_control: bool,
+ }
+ 
+ impl SharedDevice {
+--- a/crates/zakuro-gpu/src/lib.rs
++++ b/crates/zakuro-gpu/src/lib.rs
+@@ -20,11 +20,12 @@
+ pub mod state;
+ pub mod tev;
+ pub mod texture;
++pub mod widescreen;
+ 
+ use format::ColorFormat;
+ pub use interpolation::Matches;
+ use registers::*;
+-pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
++pub use backend::{area, backdrop, bottom_piece, layout, place, set_area, set_backdrop, set_bottom_piece, BottomPiece, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
+ pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
+ #[cfg(feature = "vulkan")]
+ pub use device::SharedDevice;
+@@ -667,10 +668,11 @@
+         device: Option<std::sync::Arc<SharedDevice>>,
+         title: Option<u64>,
+     ) -> Result<String, String> {
++        raster::hardware::scratch_buffers(title);
+         let kept = title.and_then(raster::hardware::pipeline_cache);
+         let mut hardware = match device {
+             Some(device) => raster::hardware::Hardware::with_device(device, true, kept)?,
+-            None => raster::hardware::Hardware::with_device(std::sync::Arc::new(raster::hardware::own_device()?), false, kept)?,
++            None => raster::hardware::Hardware::with_device(std::sync::Arc::new(raster::hardware::own_device()?), std::env::var_os("ZAKURO_DIRECT").is_some(), kept)?,
+         };
+         let scale = hardware.set_scale(scale);
+         let shaded = if hardware.shades() { "" } else { ", vertices shaded on the CPU," };
+@@ -1087,6 +1089,36 @@
+     /// kept out of write_internal, where every write paid for the stack a draw needs
+     #[inline(never)]
+     fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
++        // widescreen: the top screen's 3D projection drawn wider for this draw, the game's own put back after
++        let unwidened = self.widen_projection();
++        self.draw_shaded(memory, renderer, indexed);
++        if let Some(uniforms) = unwidened {
++            self.vertex_shader.float_uniforms = uniforms;
++        }
++    }
++
++    /// widens the vertex shader's perspective projections when the draw's for the top screen and widescreen's on,
++    /// giving back the game's own to put back after
++    fn widen_projection(&mut self) -> Option<Box<[shader::Vec4; shader::FLOAT_UNIFORMS]>> {
++        if std::env::var_os("ZAKURO_WS_DEBUG").is_some() {
++            widescreen::debug(self.internal[REG_FRAMEBUFFER_DIMENSIONS], &self.vertex_shader.float_uniforms);
++        }
++        if !widescreen::draws_top_screen(self.internal[REG_FRAMEBUFFER_DIMENSIONS]) {
++            return None;
++        }
++        let mut wider = self.vertex_shader.float_uniforms.clone();
++        let count = widescreen::widen(&mut wider);
++        if count == 0 {
++            return None;
++        }
++        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            log::info!("widescreen: drawing the top screen's 3D wider, {count} projection(s) in this draw");
++        }
++        Some(std::mem::replace(&mut self.vertex_shader.float_uniforms, wider))
++    }
++
++    fn draw_shaded<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
+         if self.scouting {
+             self.prepare_shaders();
+             let handed = raster::hand_out(
+--- a/crates/zakuro-gpu/src/pack.rs
++++ b/crates/zakuro-gpu/src/pack.rs
+@@ -69,12 +69,30 @@
+ impl Pack {
+     /// the pack in dir, none when it holds no picture
+     pub fn open(dir: &Path) -> Option<Pack> {
++        Self::open_without(dir, &[])
++    }
++
++    /// the pack in dir w/o its top folders named in left_out (any case), none when it holds no picture
++    pub fn open_without(dir: &Path, left_out: &[&str]) -> Option<Pack> {
+         if !dir.is_dir() {
+             return None;
+         }
+         let mut files = Vec::new();
+-        let mut scanned = HashSet::from_iter(dir.canonicalize().ok());
++        let mut scanned = HashSet::from([dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())]);
+         scan(dir, 0, &mut scanned, &mut files);
++        if !left_out.is_empty() {
++            let before = files.len();
++            files.retain(|path| {
++                let top = path.strip_prefix(dir).ok().and_then(|inside| inside.components().next()).map(|part| part.as_os_str().to_string_lossy().to_lowercase());
++                let file = path.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
++                // a top folder by its name, or one picture by the start of its file's (tex1_WxH_HASH)
++                !left_out.iter().any(|name| {
++                    let name = name.to_lowercase();
++                    if name.starts_with("tex1_") { file.starts_with(&name) } else { top.as_deref() == Some(name.as_str()) }
++                })
++            });
++            log::info!("texture pack: {} pictures left out ({})", before - files.len(), left_out.join(", "));
++        }
+         // the pack.json at the top, or for a pack put in w/ the folders around it (like its title id's) the one nearest the top
+         let top = dir.join("pack.json");
+         let nested = files.iter().filter(|path| path.file_name().is_some_and(|name| name == "pack.json")).min_by_key(|path| path.components().count());
+@@ -132,7 +150,22 @@
+             Hashing::Bytes => Hashing::Rows,
+             Hashing::Rows => Hashing::Bytes,
+         };
+-        [self.hashing, other].into_iter().find_map(|hashing| self.materials.get(&hash(hashing, data, format, width, height, rows)?).cloned())
++        let found = [self.hashing, other].into_iter().find_map(|hashing| self.materials.get(&hash(hashing, data, format, width, height, rows)?).cloned());
++        // ZAKURO_PACK_HITS=1: each picture's file the first time it replaces a texture, to tell what a pack changes
++        if let Some(material) = found.as_ref().filter(|_| std::env::var_os("ZAKURO_PACK_HITS").is_some()) {
++            static SEEN: std::sync::Mutex<Option<HashSet<u64>>> = std::sync::Mutex::new(None);
++            if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(material.hash) {
++                log::info!("texture pack: {} for a {format:?} {width}x{height} texture", material.path.display());
++            }
++        }
++        if found.is_some() {
++            static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++            let hits = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++            if hits == 1 || hits == 100 || hits == 1000 {
++                log::info!("the texture pack replaced {hits} textures so far");
++            }
++        }
++        found
+     }
+ }
+ 
+@@ -370,7 +403,8 @@
+     entries.sort();
+     for (_, path) in entries {
+         if path.is_dir() {
+-            let new = path.canonicalize().is_ok_and(|real| scanned.insert(real));
++            // the real path, or the path itself where the system can't say (the PS5 has no realpath)
++            let new = scanned.insert(path.canonicalize().unwrap_or_else(|_| path.clone()));
+             if new && depth < 64 {
+                 scan(&path, depth + 1, scanned, files);
+             }
+@@ -847,6 +881,27 @@
+         assert!(Pack::open(&dir).is_none());
+     }
+ 
++    /// a top folder left out (any case) takes its pictures out, and only its
++    #[test]
++    fn a_pack_leaves_out_top_folders() {
++        let dir = std::env::temp_dir().join(format!("zakuro-pack-out-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        for name in ["sticker/tex1_8x8_00000000000000AA_13.png", "HUD/tex1_8x8_00000000000000BB_13.png", "HUD/sticker/tex1_8x8_00000000000000CC_13.png"] {
++            std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
++            write_png(&dir.join(name), 1, 1, &[1, 2, 3, 255]);
++        }
++        let mut all: Vec<u64> = Pack::open(&dir).unwrap().materials.keys().copied().collect();
++        all.sort();
++        assert_eq!(all, vec![0xAA, 0xBB, 0xCC]);
++        let mut kept: Vec<u64> = Pack::open_without(&dir, &["STICKER"]).unwrap().materials.keys().copied().collect();
++        kept.sort();
++        assert_eq!(kept, vec![0xBB, 0xCC]);
++        let mut kept: Vec<u64> = Pack::open_without(&dir, &["tex1_8x8_00000000000000BB"]).unwrap().materials.keys().copied().collect();
++        kept.sort();
++        assert_eq!(kept, vec![0xAA, 0xCC], "one picture by its name");
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
+     /// a pack put in w/ its title id's folder around it (how packs come) still gets its pack.json read,
+     /// and a link back up doesn't get gone round
+     #[test]
+--- a/crates/zakuro-gpu/src/raster/hardware.rs
++++ b/crates/zakuro-gpu/src/raster/hardware.rs
+@@ -36,6 +36,10 @@
+ use hasher::{QuickMap, QuickSet};
+ 
+ mod hasher;
++
++/// VRAM as the title addresses it (the transfers come w/ those addresses): a picture made anywhere else is in main memory
++const VRAM_START: u32 = 0x1F00_0000;
++const VRAM_END: u32 = 0x1F60_0000;
+ 
+ const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/shade.vert.spv");
+ const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/raster.vert.spv");
+@@ -392,6 +396,8 @@
+     mapped: *mut u8,
+     /// the host's view needs invalidating b4 it reads what the GPU wrote
+     incoherent: bool,
++    /// the CPU reads it at full speed, when not it gets copied out first (Android's emulator has none that does)
++    cached: bool,
+ }
+ 
+ struct Image {
+@@ -1195,16 +1201,19 @@
+         };
+         let queue = Arc::new((Mutex::new(waiting), Condvar::new()));
+         let (sent, made) = mpsc::channel();
++        log::info!("renderer start: counting the cores");
+         let count = thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 3));
++        log::info!("renderer start: {count} compiler threads");
+         let threads = (0..count)
+             .map_while(|_| {
+                 let (jobs, sent, device, kept) = (queue.clone(), sent.clone(), device.clone(), kept.clone());
+                 thread::Builder::new()
+                     .name("shader compiler".into())
+-                    .spawn(move || compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, depth_format))
++                    .spawn(move || { log::info!("renderer start: a compiler thread runs"); compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, depth_format) })
+                     .ok()
+             })
+             .collect();
++        log::info!("renderer start: compiler threads started");
+         Compiler { queue, made, outstanding: 0, asked: QuickSet::default(), threads }
+     }
+ 
+@@ -1483,13 +1492,197 @@
+         .map_err(|(_, error)| format!("could not create a pipeline, {error}"))
+ }
+ 
++/// where shaders find what they read: pushed into the command buffer, or on a GPU that can't (some phones' and Android's
++/// emulator), in sets made for the batch, each a whole one, w/ what wasn't written again since the last
++enum Descriptors {
++    Pushed(ash::khr::push_descriptor::Device),
++    Sets(Sets),
++}
++
++#[derive(Default)]
++struct Sets {
++    /// the set layout a pipeline layout was made w/
++    layouts: HashMap<vk::PipelineLayout, vk::DescriptorSetLayout>,
++    /// what draws wrote so far in this batch, by binding
++    kept: [Option<Written>; BINDINGS],
++    /// the pools each command buffer's sets came from, and the ones no batch uses
++    used: HashMap<vk::CommandBuffer, Vec<vk::DescriptorPool>>,
++    spare: Vec<vk::DescriptorPool>,
++}
++
++#[derive(Clone, Copy)]
++struct Written {
++    kind: vk::DescriptorType,
++    image: vk::DescriptorImageInfo,
++    buffer: vk::DescriptorBufferInfo,
++}
++
++/// the sets a pool holds
++const POOL_SETS: u32 = 512;
++
++impl Descriptors {
++    fn new(instance: &ash::Instance, device: &ash::Device, pushes: bool) -> Descriptors {
++        if pushes {
++            Descriptors::Pushed(ash::khr::push_descriptor::Device::new(instance, device))
++        } else {
++            log::info!("the GPU has no push descriptors, sets are made for each draw");
++            Descriptors::Sets(Sets::default())
++        }
++    }
++
++    fn layout_flags(&self) -> vk::DescriptorSetLayoutCreateFlags {
++        match self {
++            Descriptors::Pushed(_) => vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR,
++            Descriptors::Sets(_) => vk::DescriptorSetLayoutCreateFlags::empty(),
++        }
++    }
++
++    /// a pipeline layout made w/ a set layout
++    fn made(&mut self, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout) {
++        if let Descriptors::Sets(sets) = self {
++            sets.layouts.insert(layout, set_layout);
++        }
++    }
++
++    /// a new batch, where nothing's written yet
++    fn begin(&mut self) {
++        if let Descriptors::Sets(sets) = self {
++            sets.kept = [None; BINDINGS];
++        }
++    }
++
++    /// the GPU's done w/ what commands recorded
++    fn done(&mut self, device: &ash::Device, commands: vk::CommandBuffer) {
++        let Descriptors::Sets(sets) = self else { return };
++        for pool in sets.used.remove(&commands).unwrap_or_default() {
++            // safe bc no batch uses its sets anymore
++            let _ = unsafe { device.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty()) };
++            sets.spare.push(pool);
++        }
++    }
++
++    /// what the next draws or dispatches read, the bindings not written staying as they were for draws
++    /// commands has to be recording, and what's written live till its batch is done, like for the push descriptors
++    unsafe fn write(&mut self, device: &ash::Device, commands: vk::CommandBuffer, point: vk::PipelineBindPoint, layout: vk::PipelineLayout, writes: &[vk::WriteDescriptorSet]) {
++        let sets = match self {
++            Descriptors::Pushed(push) => return unsafe { push.cmd_push_descriptor_set(commands, point, layout, 0, writes) },
++            Descriptors::Sets(sets) => sets,
++        };
++        let mut kept = if point == vk::PipelineBindPoint::GRAPHICS { sets.kept } else { [None; BINDINGS] };
++        for write in writes {
++            let mut written = Written { kind: write.descriptor_type, image: Default::default(), buffer: Default::default() };
++            // safe bc every write here has the one info its type takes
++            unsafe {
++                if let Some(image) = write.p_image_info.as_ref() {
++                    written.image = *image;
++                }
++                if let Some(buffer) = write.p_buffer_info.as_ref() {
++                    written.buffer = *buffer;
++                }
++            }
++            kept[write.dst_binding as usize] = Some(written);
++        }
++        if point == vk::PipelineBindPoint::GRAPHICS {
++            sets.kept = kept;
++        }
++        // safe bc the set's new, and nothing reads it b4 it's written
++        unsafe {
++            let Some(set) = sets.allocate(device, commands, layout) else { return };
++            let whole: Vec<_> = kept
++                .iter()
++                .enumerate()
++                .filter_map(|(binding, written)| {
++                    let written = written.as_ref()?;
++                    let write = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding as u32).descriptor_type(written.kind);
++                    Some(match written.kind {
++                        vk::DescriptorType::COMBINED_IMAGE_SAMPLER | vk::DescriptorType::STORAGE_IMAGE => write.image_info(std::slice::from_ref(&written.image)),
++                        _ => write.buffer_info(std::slice::from_ref(&written.buffer)),
++                    })
++                })
++                .collect();
++            device.update_descriptor_sets(&whole, &[]);
++            device.cmd_bind_descriptor_sets(commands, point, layout, 0, &[set], &[]);
++        }
++    }
++
++    unsafe fn destroy(&mut self, device: &ash::Device) {
++        if let Descriptors::Sets(sets) = self {
++            for pool in sets.spare.drain(..).chain(sets.used.drain().flat_map(|(_, pools)| pools)) {
++                unsafe { device.destroy_descriptor_pool(pool, None) };
++            }
++        }
++    }
++}
++
++impl Sets {
++    /// a set from the batch's last pool, or from another once that's full
++    unsafe fn allocate(&mut self, device: &ash::Device, commands: vk::CommandBuffer, layout: vk::PipelineLayout) -> Option<vk::DescriptorSet> {
++        let layouts = [*self.layouts.get(&layout)?];
++        let pools = self.used.entry(commands).or_default();
++        for fresh in [false, true] {
++            if fresh || pools.is_empty() {
++                let pool = match self.spare.pop() {
++                    Some(pool) => pool,
++                    None => {
++                        let sizes = [
++                            (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 3),
++                            (vk::DescriptorType::UNIFORM_BUFFER, 1),
++                            (vk::DescriptorType::STORAGE_BUFFER, 4),
++                            (vk::DescriptorType::STORAGE_IMAGE, 2),
++                        ]
++                        .map(|(kind, each)| vk::DescriptorPoolSize::default().ty(kind).descriptor_count(each * POOL_SETS));
++                        let info = vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(&sizes);
++                        unsafe { device.create_descriptor_pool(&info, None) }.inspect_err(|error| log::error!("no descriptor pool, {error}")).ok()?
++                    }
++                };
++                pools.push(pool);
++            }
++            let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(*pools.last()?).set_layouts(&layouts);
++            if let Ok(made) = unsafe { device.allocate_descriptor_sets(&info) } {
++                return made.first().copied();
++            }
++        }
++        None
++    }
++}
++
++/// set for a title that gives each of its screens a buffer over part of the other's and clears either whole, w/ a draw,
++/// b4 drawing into it again (Sticker Star): neither has to come down to memory for the other then,
++/// which waits for the GPU four times a frame and is most of one on a phone
++static SCRATCH_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// the titles known to, each had its pictures compared w/ and w/o it
++const SCRATCH_TITLES: [u64; 1] = [0x0004_0000_000A_5F00];
++
++/// ZAKURO_APART=0 brings the buffers down anyway, to tell the two apart
++pub(crate) fn scratch_buffers(title: Option<u64>) {
++    let on = title.is_some_and(|title| SCRATCH_TITLES.contains(&title)) && std::env::var("ZAKURO_APART").map_or(true, |v| v != "0");
++    SCRATCH_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// the start and end of VRAM as surfaces' addresses go
++const VRAM: std::ops::Range<u32> = 0x1F00_0000..0x1F60_0000;
++
++/// are two surfaces over the same memory such buffers, what one holds being nothing to the other
++fn apart(a: &Surface, b: &Surface) -> bool {
++    let depth = |s: &Surface| matches!(s.kind, Kind::Depth(_));
++    SCRATCH_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
++        && a.tiled
++        && b.tiled
++        && VRAM.contains(&a.addr)
++        && VRAM.contains(&b.addr)
++        && depth(a) == depth(b)
++        && a.addr != b.addr
++        && (a.width, a.height) != (b.width, b.height)
++}
++
+ pub struct Hardware {
+     /// the device (maybe the presenter's too), kept till this lets go
+     _shared: Arc<SharedDevice>,
+     /// does the presenter share the device and show screens straight from the images the GPU turns them upright into
+     direct: bool,
+     device: ash::Device,
+-    push: ash::khr::push_descriptor::Device,
++    push: Descriptors,
+     queue: vk::Queue,
+     memory_types: vk::PhysicalDeviceMemoryProperties,
+     uniform_alignment: u64,
+@@ -1653,7 +1846,7 @@
+         // safe bc the physical device came from this instance
+         let properties = unsafe { instance.get_physical_device_properties(physical) };
+         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+-        let push = ash::khr::push_descriptor::Device::new(&instance, &device);
++        let mut push = Descriptors::new(&instance, &device, shared.pushes);
+ 
+         // safe bc everything below is made from the device just created, w/ create infos that live as long as each call
+         unsafe {
+@@ -1699,7 +1892,7 @@
+             let set_layout = device
+                 .create_descriptor_set_layout(
+                     &vk::DescriptorSetLayoutCreateInfo::default()
+-                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
++                        .flags(push.layout_flags())
+                         .bindings(&bindings),
+                     None,
+                 )
+@@ -1708,6 +1901,7 @@
+             let layout = device
+                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts), None)
+                 .map_err(vk_error("create a pipeline layout"))?;
++            push.made(layout, set_layout);
+             let module = |spirv: &[u8]| -> Result<vk::ShaderModule, String> {
+                 let words = ash::util::read_spv(&mut Cursor::new(spirv)).map_err(|e| e.to_string())?;
+                 device
+@@ -1725,6 +1919,7 @@
+                 size: 0,
+                 mapped: std::ptr::null_mut(),
+                 incoherent: false,
++                cached: true,
+             };
+             let depth_format = depth_format(&instance, physical).ok_or("the GPU can't draw into a depth and stencil format")?;
+             if depth_format == FLOAT_DEPTH_FORMAT {
+@@ -1741,15 +1936,20 @@
+                 log::info!("the GPU can't blit depth buffers, they are scaled on the CPU on their way to and from memory");
+             }
+             let timestamps = instance.get_physical_device_queue_family_properties(physical)[family as usize].timestamp_valid_bits > 0;
++            log::info!("renderer start: reading the saved pipelines");
+             // the driver checks the data is for this GPU and ignores it if not
+             let saved = kept_pipelines.as_deref().and_then(read_pipeline_cache).unwrap_or_default();
++            log::info!("renderer start: {} bytes of saved pipelines, making the pipeline cache", saved.len());
+             let pipeline_cache = device
+                 .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&saved), None)
+                 .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
+                 .map_err(vk_error("create a pipeline cache"))?;
++            log::info!("renderer start: starting the shader compiler");
+             let compiler = Compiler::start(device.clone(), pipeline_cache, kept_pipelines.clone(), layout, [fragment_shader, depth_fragment_shader], dynamic, depth_format);
++            log::info!("renderer start: the shader compiler started, blend {} logic op {}", dynamic.blend, dynamic.logic_op);
+             let blend_state = dynamic.blend.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
+             let logic_op_state = dynamic.logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
++            log::info!("renderer start: extensions loaded");
+             let mut hardware = Hardware {
+                 ring: unmade(),
+                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
+@@ -1965,7 +2165,8 @@
+                 }
+             };
+             let incoherent = !flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+-            Ok(Buffer { buffer, memory, size, mapped, incoherent })
++            let cached = flags.contains(vk::MemoryPropertyFlags::HOST_CACHED);
++            Ok(Buffer { buffer, memory, size, mapped, incoherent, cached })
+         }
+     }
+ 
+@@ -2092,6 +2293,7 @@
+             self.recording = true;
+             self.set = Set::default();
+             self.pushed = [None; BINDINGS];
++            self.push.begin();
+             self.start_timing()?;
+             // the batch b4 may still be running
+             self.unfenced = true;
+@@ -2494,7 +2696,7 @@
+         let row = self.surfaces[index].row_bytes();
+         let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
+         let others: Vec<usize> = (0..self.surfaces.len())
+-            .filter(|&i| i != index && self.surfaces[i].dirty_overlaps(from, to))
++            .filter(|&i| i != index && self.surfaces[i].dirty_overlaps(from, to) && !apart(&self.surfaces[i], &self.surfaces[index]))
+             .collect();
+         if !others.is_empty() {
+             self.write_back(memory, others)?;
+@@ -2534,6 +2736,44 @@
+         Ok(index)
+     }
+ 
++    /// a transfer's about to write all of a surface: what it held b4 doesn't matter, and neither does what others drew under it,
++    /// which w/o this comes down to memory first (Sticker Star keeps its screens and what it makes them from over each other)
++    /// only for the titles tried w/ it, and not the first time, when there's no surface yet
++    fn written_over<M: GpuMemory>(
++        &mut self,
++        memory: &mut M,
++        source: usize,
++        (addr, (width, height), kind, tiled): (u32, (u32, u32), Kind, bool),
++    ) -> Result<(), String> {
++        let found = self.surfaces.iter().position(|s| s.addr == addr && s.width == width && s.height == height && s.kind == kind && s.tiled == tiled);
++        let Some(index) = found.filter(|_| SCRATCH_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)) else { return Ok(()) };
++        let size = self.surfaces[index].size();
++        if index == source || self.surfaces[index].checked || self.surfaces[source].overlaps(addr, size) {
++            return Ok(());
++        }
++        let others: Vec<usize> = (0..self.surfaces.len()).filter(|&i| i != index && self.surfaces[i].dirty_overlaps(addr, size)).collect();
++        let apart: Vec<usize> = others.into_iter().filter(|&i| !self.surfaces[i].supersede(addr, size)).collect();
++        if !apart.is_empty() {
++            self.write_back(memory, apart)?;
++            self.begin()?;
++        }
++        // the shadow is what memory holds now, what differs from it when this is written back was written since
++        if self.surfaces[index].stale.is_some() || !self.surfaces[index].watch.is_some_and(|watch| memory.unchanged(addr, size, watch)) {
++            let mut bytes = std::mem::take(&mut self.scratch);
++            bytes.resize(size as usize, 0);
++            memory.read(addr, &mut bytes);
++            self.surfaces[index].keep(&bytes);
++            self.scratch = bytes;
++            self.surfaces[index].watch = memory.watch(addr, size);
++        }
++        let surface = &mut self.surfaces[index];
++        surface.stale = None;
++        surface.cleared = None;
++        surface.dirty = None;
++        surface.checked = true;
++        Ok(())
++    }
++
+     /// the GPU drew rows of a surface that other surfaces over the same memory hold older,
+     /// the next use of one looks at memory again after what this one drew gets written back
+     /// the other buffer of the same draw is left alone, titles pack color and depth next to each other
+@@ -2544,7 +2784,7 @@
+         let (start, end) = (start / 8 * 8, end.div_ceil(8).saturating_mul(8).min(s.height));
+         let (addr, len) = (s.addr + start * row, end.saturating_sub(start) * row);
+         for i in 0..self.surfaces.len() {
+-            if i != index && Some(i) != pair && self.surfaces[i].overlaps(addr, len) {
++            if i != index && Some(i) != pair && self.surfaces[i].overlaps(addr, len) && !apart(&self.surfaces[i], &self.surfaces[index]) {
+                 self.surfaces[i].checked = false;
+             }
+         }
+@@ -3055,6 +3295,10 @@
+     fn cached(&mut self, key: PipelineKey) -> Option<vk::Pipeline> {
+         let modules = [self.vertex_module(key.vertex), fragment_module(self.fragment_modules(), &key)];
+         let started = std::time::Instant::now();
++        if !self._shared.cache_control {
++            // it can't tell whether it's there w/o making it
++            return None;
++        }
+         let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+         let pipeline = compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.depth_format).ok()?;
+         log::debug!(
+@@ -4181,7 +4425,7 @@
+                 }
+             }
+             if !writes.is_empty() {
+-                self.push.cmd_push_descriptor_set(commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, writes);
++                self.push.write(&self.device, commands, vk::PipelineBindPoint::GRAPHICS, self.layout, writes);
+             }
+             self.draws += 1;
+             match vertex_infos {
+@@ -4344,6 +4588,9 @@
+         let (source, target) = loop {
+             // the rows it reads, what's drawn over the rest stays on the GPU
+             let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, Some((row, row + rows)))?;
++            if t.copy == output_size {
++                self.written_over(memory, source, (t.output, output_size, output_kind, t.output_tiled))?;
++            }
+             let target = self.surface(memory, t.output, output_size, output_kind, t.output_tiled)?;
+             if self.surfaces[source].checked && self.surfaces[target].checked {
+                 break (source, target);
+@@ -4400,6 +4647,13 @@
+             self.upright_image(target, true)?;
+         }
+         self.submit()?;
++        // a picture made a texture in main memory (Sticker Star's Paperize snapshot of the screen): the title may
++        // draw w/ it right away, from memory, so it's written back now; left to arrive later, the first draws
++        // showed what was there b4 (another place's snapshot, or garbage)
++        // (addresses here are the title's own, FCRAM's linear heap starts at 0x14000000 there, VRAM at 0x1F000000)
++        if t.output_tiled && !(VRAM_START..VRAM_END).contains(&t.output) {
++            self.write_back(memory, vec![target])?;
++        }
+         Ok(true)
+     }
+ 
+@@ -4542,7 +4796,7 @@
+         // safe bc we're recording, outside rendering, on images in the general layout made for storage
+         unsafe {
+             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
+-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
++            self.push.write(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes);
+             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+             self.unfenced = true;
+             self.device.cmd_dispatch(self.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
+@@ -4790,7 +5044,7 @@
+             self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, samples, &regions);
+             self.barrier();
+             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
+-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
++            self.push.write(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes);
+             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
+             self.unfenced = true;
+             self.device.cmd_dispatch(self.commands, texture_width.div_ceil(8), texture_height.div_ceil(8), 1);
+@@ -4878,7 +5132,7 @@
+         // the host only reads it once this batch is done
+         unsafe {
+             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
+-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
++            self.push.write(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes);
+             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
+             self.unfenced = true;
+             self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
+@@ -4939,7 +5193,7 @@
+         // the presenter only reads the target in a later submission, behind a barrier of its own
+         unsafe {
+             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
+-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
++            self.push.write(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes);
+             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
+             self.unfenced = true;
+             self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
+@@ -5177,7 +5431,7 @@
+     }
+ 
+     /// a compute pipeline running spirv, w/ a pushed descriptor per binding and push constants of push bytes
+-    fn compute(&self, spirv: &[u8], bindings: &[vk::DescriptorType], push: u32) -> Result<Compute, String> {
++    fn compute(&mut self, spirv: &[u8], bindings: &[vk::DescriptorType], push: u32) -> Result<Compute, String> {
+         // safe bc it's plain object creation on our device, w/ create infos that live as long as each call
+         unsafe {
+             let words = ash::util::read_spv(&mut Cursor::new(spirv)).map_err(|e| e.to_string())?;
+@@ -5200,7 +5454,7 @@
+                 .device
+                 .create_descriptor_set_layout(
+                     &vk::DescriptorSetLayoutCreateInfo::default()
+-                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
++                        .flags(self.push.layout_flags())
+                         .bindings(&bindings),
+                     None,
+                 )
+@@ -5214,6 +5468,7 @@
+                     None,
+                 )
+                 .map_err(vk_error("create a pipeline layout"))?;
++            self.push.made(layout, set_layout);
+             let stage = vk::PipelineShaderStageCreateInfo::default()
+                 .stage(vk::ShaderStageFlags::COMPUTE)
+                 .module(shader)
+@@ -5416,6 +5671,7 @@
+                 .reset_command_buffer(frame.commands, vk::CommandBufferResetFlags::empty())
+                 .map_err(vk_error("reset a command buffer"))?;
+         }
++        self.push.done(&self.device, frame.commands);
+         let batch = frame.pending.take();
+         self.add_times(frame.commands)?;
+         self.free.push(frame);
+@@ -5439,6 +5695,7 @@
+ 
+     /// writes the given surfaces back to guest memory, from their captures when those still hold them,
+     /// otherwise running the batch and reading them back
++    #[track_caller]
+     fn write_back<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
+         self.mark(Work::Download, false);
+         let (captured, others): (Vec<usize>, Vec<usize>) =
+@@ -5460,13 +5717,20 @@
+             }
+             // safe bc the batch that filled the buffer is done, and nothing writes it again b4 this returns
+             let data = unsafe { std::slice::from_raw_parts(buffer.mapped, buffer.size as usize) };
+-            self.store(memory, i, data);
++            let copied = if buffer.cached { Vec::new() } else { data.to_vec() };
++            self.store(memory, i, if copied.is_empty() { data } else { &copied });
++            let s = &self.surfaces[i];
++            let asked = std::panic::Location::caller().line();
++            log::debug!(target: "zakuro_gpu::readbacks", "line {asked} took back 0x{:08X} {}x{} {:?}", s.addr, s.width, s.height, s.kind);
+         }
+         Ok(())
+     }
+ 
+     /// runs what the batch recorded, then reads the given surfaces back and writes them to guest memory
++    #[track_caller]
+     fn run<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
++        let started = std::time::Instant::now();
++        let asked = std::panic::Location::caller().line();
+         self.begin()?;
+         self.end_rendering();
+ 
+@@ -5539,16 +5803,19 @@
+ 
+         self.submit()?;
+         self.wait()?;
++        let waited = started.elapsed();
+         let Some(readback) = self.readback.as_ref() else { return Ok(()) };
+         if readback.incoherent {
+             let range = [vk::MappedMemoryRange::default().memory(readback.memory).offset(0).size(vk::WHOLE_SIZE)];
+             // safe bc the memory is mapped and the GPU is done w/ it
+             unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+         }
+-        let mapped = readback.mapped;
++        let (mapped, cached) = (readback.mapped, readback.cached);
+         for (&i, &offset) in dirty.iter().zip(&offsets) {
+             // safe bc the GPU finished writing the buffer, and the range was sized for this surface
+             let data = unsafe { std::slice::from_raw_parts(mapped.add(offset as usize), size_of(&self.surfaces[i]) as usize) };
++            let data = if cached { std::borrow::Cow::Borrowed(data) } else { std::borrow::Cow::Owned(data.to_vec()) };
++            let data = &data[..];
+             match factor(&self.surfaces[i]) {
+                 1 => self.store(memory, i, data),
+                 n => {
+@@ -5557,6 +5824,10 @@
+                     self.store(memory, i, &data);
+                 }
+             }
++        }
++        for &i in &dirty {
++            let s = &self.surfaces[i];
++            log::debug!(target: "zakuro_gpu::readbacks", "line {asked} read back 0x{:08X} {}x{} {:?} rows {:?}, {:?} waiting, {:?} in all", s.addr, s.width, s.height, s.kind, s.dirty, waited, started.elapsed());
+         }
+         Ok(())
+     }
+@@ -5743,6 +6014,7 @@
+                 self.device.destroy_shader_module(module, None);
+             }
+             self.device.destroy_pipeline_layout(self.layout, None);
++            self.push.destroy(&self.device);
+             self.device.destroy_descriptor_set_layout(self.set_layout, None);
+             self.device.destroy_fence(self.fence, None);
+             for frame in self.free.iter().chain(&self.in_flight) {
+@@ -5854,11 +6126,52 @@
+             instance.enumerate_device_extension_properties(device).unwrap_or_default(),
+         )
+     };
+-    let push = extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::push_descriptor::NAME));
+-    properties.api_version >= vk::API_VERSION_1_3
+-        && features.depth_clamp == vk::TRUE
+-        && depth_format(instance, device).is_some()
+-        && push
++    let has = |name: &std::ffi::CStr| extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
++    let missing: Vec<String> = [
++        (vulkan_version(&properties) >= vk::API_VERSION_1_1, "Vulkan 1.1".to_owned()),
++        (features.depth_clamp == vk::TRUE, "depth clamping".to_owned()),
++        (depth_format(instance, device).is_some(), "a depth and stencil format".to_owned()),
++    ]
++    .into_iter()
++    // what Vulkan 1.3 has in it, older ones have as extensions, phones' mostly
++    .chain(STAND_INS.iter().filter(|_| vulkan_version(&properties) < vk::API_VERSION_1_3).map(|name| (has(name), name.to_string_lossy().into_owned())))
++    .filter(|(there, _)| !there)
++    .map(|(_, what)| what)
++    .collect();
++    if !missing.is_empty() {
++        let name = properties.device_name_as_c_str().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
++        log::info!("{name} can't draw the 3D, it has no {}", missing.join(", "));
++    }
++    missing.is_empty()
++}
++
++/// the extensions that stand in for what's used of Vulkan 1.3 on an older one, and what they need in turn
++const STAND_INS: [&std::ffi::CStr; 5] = [
++    ash::khr::dynamic_rendering::NAME,
++    ash::khr::depth_stencil_resolve::NAME,
++    ash::khr::create_renderpass2::NAME,
++    ash::khr::synchronization2::NAME,
++    ash::ext::extended_dynamic_state::NAME,
++];
++
++/// the Vulkan a GPU does, ZAKURO_VULKAN_11 set has it be 1.1, to try what older phones' go thru
++fn vulkan_version(properties: &vk::PhysicalDeviceProperties) -> u32 {
++    if std::env::var_os("ZAKURO_VULKAN_11").is_some() { vk::API_VERSION_1_1 } else { properties.api_version }
++}
++
++/// a device's functions, each by its name or by the one it had as an extension
++fn functions(instance: &ash::Instance, device: vk::Device) -> ash::Device {
++    // safe bc the functions are asked for by the names they're loaded under, the extensions' have the same signatures
++    unsafe {
++        let get = |name: &std::ffi::CStr| {
++            let find = |name: &std::ffi::CStr| instance.get_device_proc_addr(device, name.as_ptr());
++            let found = find(name).or_else(|| {
++                ["KHR", "EXT"].iter().find_map(|suffix| find(&std::ffi::CString::new([name.to_bytes(), suffix.as_bytes()].concat()).ok()?))
++            });
++            found.map_or(std::ptr::null(), |function| function as *const std::ffi::c_void)
++        };
++        ash::Device::from_parts_1_3(device, ash::DeviceFnV1_0::load(get), ash::DeviceFnV1_1::load(get), ash::DeviceFnV1_2::load(get), ash::DeviceFnV1_3::load(get))
++    }
+ }
+ 
+ /// the format a GPU draws depth buffers into, DEPTH_FORMAT (the console's 24 bits) or where it can't, FLOAT_DEPTH_FORMAT
+@@ -5896,7 +6209,24 @@
+ ) -> Result<SharedDevice, String> {
+     let priorities = [1.0];
+     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+-    let mut extensions = vec![ash::khr::push_descriptor::NAME.as_ptr()];
++    // safe bc the physical device came from this instance
++    let (properties, available) =
++        unsafe { (instance.get_physical_device_properties(physical), instance.enumerate_device_extension_properties(physical).unwrap_or_default()) };
++    let has = |name: &std::ffi::CStr| available.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
++    let old = vulkan_version(&properties) < vk::API_VERSION_1_3;
++    // ZAKURO_NO_PUSH set goes w/o push descriptors, to try what the GPUs that lack them go thru
++    let pushes = has(ash::khr::push_descriptor::NAME) && std::env::var_os("ZAKURO_NO_PUSH").is_none();
++    let cache_control = !old || has(ash::ext::pipeline_creation_cache_control::NAME);
++    let mut extensions = Vec::new();
++    if pushes {
++        extensions.push(ash::khr::push_descriptor::NAME.as_ptr());
++    }
++    if old {
++        extensions.extend(STAND_INS.iter().map(|name| name.as_ptr()));
++        if cache_control {
++            extensions.push(ash::ext::pipeline_creation_cache_control::NAME.as_ptr());
++        }
++    }
+     extensions.extend_from_slice(extra);
+     extensions.extend(crate::instance::portability_subset(instance, physical).map(std::ffi::CStr::as_ptr));
+     // safe bc the physical device came from this instance
+@@ -5929,8 +6259,15 @@
+     let mut info = vk::DeviceCreateInfo::default()
+         .queue_create_infos(&queues)
+         .enabled_extension_names(&extensions)
+-        .enabled_features(&features)
+-        .push_next(&mut features13);
++        .enabled_features(&features);
++    let mut rendering = vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
++    let mut synchronization = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
++    let mut state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
++    let mut control = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default().pipeline_creation_cache_control(true);
++    info = if old { info.push_next(&mut rendering).push_next(&mut synchronization).push_next(&mut state) } else { info.push_next(&mut features13) };
++    if old && cache_control {
++        info = info.push_next(&mut control);
++    }
+     if dynamic.blend {
+         info = info.push_next(&mut blend_state);
+     }
+@@ -5939,10 +6276,11 @@
+     }
+     // safe bc the caller checked the device has all of this
+     let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vk_error("create a device"))?;
++    let device = if old { functions(instance, device.handle()) } else { device };
+     // safe bc it's a queue the device was made w/
+     let queue = unsafe { device.get_device_queue(family, 0) };
+     let (_entry, instance) = (entry.clone(), instance.clone());
+-    Ok(SharedDevice { _entry, instance, physical, family, device, queue, logic_ops, statistics, dynamic })
++    Ok(SharedDevice { _entry, instance, physical, family, device, queue, logic_ops, statistics, dynamic, pushes, cache_control })
+ }
+ 
+ /// which of the blend state the device lets draws set as they go, none w/ ZAKURO_STATIC_BLEND set, to compare the two
+@@ -6015,7 +6353,7 @@
+         }
+     }
+     best.map(|(_, device, family)| (device, family))
+-        .ok_or_else(|| "no GPU with Vulkan 1.3, push descriptors and a D24S8 depth format".to_owned())
++        .ok_or_else(|| "no GPU with what the 3D needs of Vulkan".to_owned())
+ }
+ 
+ #[cfg(test)]
+--- a/crates/zakuro-gpu/src/shader/batch.rs
++++ b/crates/zakuro-gpu/src/shader/batch.rs
+@@ -66,6 +66,7 @@
+ pub(super) struct Emitters {
+     slot: [usize; LANES],
+     completes: [bool; LANES],
++    inverted: [bool; LANES],
+     slots: [Triangle; LANES],
+     pub(super) triangles: [Vec<Triangle>; LANES],
+ }
+@@ -75,6 +76,7 @@
+         Emitters {
+             slot: [0; LANES],
+             completes: [false; LANES],
++            inverted: [false; LANES],
+             slots: [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES],
+             triangles: std::array::from_fn(|_| Vec::new()),
+         }
+@@ -164,8 +166,8 @@
+     }
+     for lane in (0..LANES).filter(|lane| active & (1 << lane) != 0) {
+         if emitters.completes[lane] {
+-            let triangle = emitters.slots[lane];
+-            emitters.triangles[lane].push(triangle);
++            let [a, b, c] = emitters.slots[lane];
++            emitters.triangles[lane].push(if emitters.inverted[lane] { [b, a, c] } else { [a, b, c] });
+         }
+     }
+ }
+@@ -220,6 +222,7 @@
+                     for lane in (0..LANES).filter(|lane| active & (1 << lane) != 0) {
+                         emitters.slot[lane] = slot;
+                         emitters.completes[lane] = completes;
++                        emitters.inverted[lane] = op.instruction.emit_inverted();
+                     }
+                 }
+                 pc += 1;
+--- a/crates/zakuro-gpu/src/shader/isa.rs
++++ b/crates/zakuro-gpu/src/shader/isa.rs
+@@ -200,6 +200,12 @@
+         (self.0 >> 23) & 1 != 0
+     }
+ 
++    /// setemit, whether the triangle the next emit completes is wound the other way (its first two vertices swapped)
++    /// a quad's two triangles out of one strip of emits face the same way like that
++    pub fn emit_inverted(self) -> bool {
++        (self.0 >> 22) & 1 != 0
++    }
++
+     // flow control
+ 
+     /// (destination, instruction count)
+--- a/crates/zakuro-gpu/src/shader/jit.rs
++++ b/crates/zakuro-gpu/src/shader/jit.rs
+@@ -134,6 +134,7 @@
+     outputs: u16,
+     slot: [usize; LANES],
+     completes: [bool; LANES],
++    inverted: bool,
+     slots: [Triangle; LANES],
+     triangles: [Vec<Triangle>; LANES],
+ }
+@@ -144,6 +145,7 @@
+             outputs,
+             slot: [0; LANES],
+             completes: [false; LANES],
++            inverted: false,
+             slots: [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES],
+             triangles: std::array::from_fn(|_| Vec::new()),
+         }
+@@ -185,7 +187,9 @@
+     // safe, same as in floor, and emitted is the caller's for as long as the program runs, or none
+     let Some(emitted) = (unsafe { (*context).emitted.as_mut() }) else { return };
+     emitted.slot = [slot as usize; LANES];
+-    emitted.completes = [completes != 0; LANES];
++    // bit 0 the emit completes a triangle, bit 1 it's wound the other way
++    emitted.completes = [completes & 1 != 0; LANES];
++    emitted.inverted = completes & 2 != 0;
+ }
+ 
+ extern "C" fn emit(context: *mut Context) {
+@@ -193,13 +197,15 @@
+     let (outputs, emitted) = unsafe { (&(*context).outputs, (*context).emitted.as_mut()) };
+     let Some(emitted) = emitted else { return };
+     let written = emitted.outputs;
++    let inverted = emitted.inverted;
+     let lanes = emitted.slots.iter_mut().zip(&mut emitted.triangles).zip(emitted.slot.iter().zip(&emitted.completes));
+     for (lane, ((slots, triangles), (&slot, &completes))) in lanes.enumerate() {
+         for register in (0..OUTPUT_REGISTERS).filter(|register| written & (1 << register) != 0) {
+             slots[slot][register] = std::array::from_fn(|component| outputs[register][component][lane]);
+         }
+         if completes {
+-            triangles.push(*slots);
++            let [a, b, c] = *slots;
++            triangles.push(if inverted { [b, a, c] } else { [a, b, c] });
+         }
+     }
+ }
+@@ -1000,7 +1006,8 @@
+         match op.opcode {
+             OpCode::SetEmit => {
+                 let slot = self.builder.ins().iconst(types::I32, instruction.emit_vertex().min(2) as i64);
+-                let completes = self.builder.ins().iconst(types::I32, instruction.emit_primitive() as i64);
++                let completes = (instruction.emit_primitive() as i64) | (instruction.emit_inverted() as i64) << 1;
++                let completes = self.builder.ins().iconst(types::I32, completes);
+                 self.builder.ins().call(self.helpers.set_emit, &[self.context, slot, completes]);
+             }
+             OpCode::Emit => {
+--- a/crates/zakuro-gpu/src/shader/mod.rs
++++ b/crates/zakuro-gpu/src/shader/mod.rs
+@@ -433,6 +433,7 @@
+     slots: [[Vec4; OUTPUT_REGISTERS]; 3],
+     slot: usize,
+     completes_primitive: bool,
++    inverted: bool,
+     /// finished triangles, as each vertex's output registers
+     pub triangles: Vec<[[Vec4; OUTPUT_REGISTERS]; 3]>,
+ }
+@@ -794,13 +795,15 @@
+                 if let Some(emitter) = emitter.as_deref_mut() {
+                     emitter.slot = instruction.emit_vertex().min(2);
+                     emitter.completes_primitive = instruction.emit_primitive();
++                    emitter.inverted = instruction.emit_inverted();
+                 }
+             }
+             OpCode::Emit => {
+                 if let Some(emitter) = emitter.as_deref_mut() {
+                     emitter.slots[emitter.slot] = state.output;
+                     if emitter.completes_primitive {
+-                        emitter.triangles.push(emitter.slots);
++                        let [a, b, c] = emitter.slots;
++                        emitter.triangles.push(if emitter.inverted { [b, a, c] } else { [a, b, c] });
+                     }
+                 }
+             }
+@@ -1986,4 +1989,24 @@
+         assert_eq!(b[0], [11.0, 2.0, 0.0, 1.0]);
+         assert_eq!(c[0], [1.0, 2.0, 0.0, 1.0]);
+     }
+-}
++
++    /// setemit's bit 22 winds the triangle it completes the other way, its first two vertices swapped
++    /// (Sticker Star's damage numbers are quads like that, w/ culling on the 2nd half went missing w/o it)
++    #[test]
++    fn a_geometry_shader_can_wind_a_triangle_the_other_way() {
++        let setemit = |slot: u32, primitive: bool, inverted: bool| (0x2B << 26) | (slot << 24) | ((primitive as u32) << 23) | ((inverted as u32) << 22);
++        let emit = 0x2A << 26;
++        let mov = 0x13 << 26; // mov o0, v0
++        let add = 1 << 7; // add o0, v0, v1
++        let program = [setemit(0, false, false), mov, emit, setemit(1, false, false), add, emit, setemit(2, true, true), mov, emit, 0x22 << 26];
++        let unit = unit_with(&program, &[IDENTITY]);
++        let mut state = ShaderState::new();
++        state.input[0] = [1.0, 2.0, 0.0, 1.0];
++        state.input[1] = [10.0, 0.0, 0.0, 0.0];
++        let mut emitter = Emitter::default();
++        run_geometry(&unit, &mut state, &mut emitter);
++        let [a, b, _] = emitter.triangles[0];
++        assert_eq!(a[0], [11.0, 2.0, 0.0, 1.0]);
++        assert_eq!(b[0], [1.0, 2.0, 0.0, 1.0]);
++    }
++}

@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Local launcher. No console connection, login or Python packages required."""
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+if sys.version_info < (3, 10):  # noqa: UP036 - checked before importing the Python 3.10 modules
+    raise SystemExit("Zakuro Alola requires Python 3.10 or later.")
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+from launcher import cli  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(cli())
